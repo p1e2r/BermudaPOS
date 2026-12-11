@@ -869,7 +869,8 @@ mod tests {
 
     #[test]
     fn placeholders() {
-        let s = Settings::default();
+        let mut s = Settings::default();
+        s.store.name = "My Store".into();
         let sale = sample_sale(&s);
         let t = fill("{store} {receipt} {items}", &sale, &s);
         let _ = &sale;
