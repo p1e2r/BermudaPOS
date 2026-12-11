@@ -4,38 +4,127 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use chrono::{DateTime, Datelike, FixedOffset, Local};
+use chrono::{DateTime, Datelike, FixedOffset, Local, NaiveDate};
 use rust_xlsxwriter::{Format, FormatAlign, Workbook, Worksheet};
 
 use crate::model::*;
 
+/// A period of sales. All bounds are whole local days, inclusive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Range {
     Today,
+    Yesterday,
     Last7Days,
+    ThisWeek,
+    LastWeek,
     ThisMonth,
+    LastMonth,
+    ThisYear,
+    LastYear,
     All,
+    /// A single day.
+    Day(NaiveDate),
+    /// A calendar month (any day inside it).
+    Month(NaiveDate),
+    /// From .. to, inclusive.
+    Custom(NaiveDate, NaiveDate),
+}
+
+fn month_start(d: NaiveDate) -> NaiveDate {
+    d.with_day(1).unwrap()
+}
+
+fn month_end(d: NaiveDate) -> NaiveDate {
+    let next = if d.month() == 12 {
+        NaiveDate::from_ymd_opt(d.year() + 1, 1, 1)
+    } else {
+        NaiveDate::from_ymd_opt(d.year(), d.month() + 1, 1)
+    };
+    next.unwrap() - chrono::Duration::days(1)
 }
 
 impl Range {
-    pub fn label(self) -> &'static str {
+    /// Quick choices shown as chips.
+    pub const PRESETS: [Range; 10] = [
+        Range::Today,
+        Range::Yesterday,
+        Range::Last7Days,
+        Range::ThisWeek,
+        Range::LastWeek,
+        Range::ThisMonth,
+        Range::LastMonth,
+        Range::ThisYear,
+        Range::LastYear,
+        Range::All,
+    ];
+
+    /// First and last day, or None for all time.
+    pub fn bounds_on(self, today: NaiveDate) -> Option<(NaiveDate, NaiveDate)> {
+        let d = chrono::Duration::days;
+        let monday = today - d(today.weekday().num_days_from_monday() as i64);
+        Some(match self {
+            Range::All => return None,
+            Range::Today => (today, today),
+            Range::Yesterday => (today - d(1), today - d(1)),
+            Range::Last7Days => (today - d(6), today),
+            Range::ThisWeek => (monday, monday + d(6)),
+            Range::LastWeek => (monday - d(7), monday - d(1)),
+            Range::ThisMonth => (month_start(today), month_end(today)),
+            Range::LastMonth => {
+                let prev = month_start(today) - d(1);
+                (month_start(prev), month_end(prev))
+            }
+            Range::ThisYear => (NaiveDate::from_ymd_opt(today.year(), 1, 1)?, NaiveDate::from_ymd_opt(today.year(), 12, 31)?),
+            Range::LastYear => (NaiveDate::from_ymd_opt(today.year() - 1, 1, 1)?, NaiveDate::from_ymd_opt(today.year() - 1, 12, 31)?),
+            Range::Day(x) => (x, x),
+            Range::Month(x) => (month_start(x), month_end(x)),
+            Range::Custom(a, b) => (a.min(b), a.max(b)),
+        })
+    }
+
+    pub fn bounds(self) -> Option<(NaiveDate, NaiveDate)> {
+        self.bounds_on(Local::now().date_naive())
+    }
+
+    pub fn label(self) -> String {
+        use crate::i18n::tr;
         match self {
-            Range::Today => crate::i18n::tr("Today"),
-            Range::Last7Days => crate::i18n::tr("Last 7 days"),
-            Range::ThisMonth => crate::i18n::tr("This month"),
-            Range::All => crate::i18n::tr("All time"),
+            Range::Today => tr("Today").into(),
+            Range::Yesterday => tr("Yesterday").into(),
+            Range::Last7Days => tr("Last 7 days").into(),
+            Range::ThisWeek => tr("This week").into(),
+            Range::LastWeek => tr("Last week").into(),
+            Range::ThisMonth => tr("This month").into(),
+            Range::LastMonth => tr("Last month").into(),
+            Range::ThisYear => tr("This year").into(),
+            Range::LastYear => tr("Last year").into(),
+            Range::All => tr("All time").into(),
+            Range::Day(x) => x.format("%d/%m/%Y").to_string(),
+            Range::Month(x) => x.format("%m/%Y").to_string(),
+            Range::Custom(..) => {
+                let (a, b) = self.bounds().unwrap();
+                if a == b { a.format("%d/%m/%Y").to_string() } else { format!("{} – {}", a.format("%d/%m/%Y"), b.format("%d/%m/%Y")) }
+            }
+        }
+    }
+
+    /// Short text for file names: "2026-12-11", "2026-12", "2026-12-01_2026-12-15", "all".
+    pub fn file_tag(self) -> String {
+        match self.bounds() {
+            None => "all".into(),
+            Some((a, b)) if a == b => a.format("%Y-%m-%d").to_string(),
+            Some((a, b)) if a == month_start(a) && b == month_end(a) => a.format("%Y-%m").to_string(),
+            Some((a, b)) if a.month() == 1 && a.day() == 1 && b.month() == 12 && b.day() == 31 && a.year() == b.year() => a.format("%Y").to_string(),
+            Some((a, b)) => format!("{}_{}", a.format("%Y-%m-%d"), b.format("%Y-%m-%d")),
         }
     }
 
     pub fn contains(self, ts: &str) -> bool {
         let Ok(t) = DateTime::<FixedOffset>::parse_from_rfc3339(ts) else { return false };
-        let t = t.with_timezone(&Local);
-        let now = Local::now();
-        match self {
-            Range::All => true,
-            Range::Today => t.date_naive() == now.date_naive(),
-            Range::Last7Days => (now.date_naive() - t.date_naive()).num_days() < 7 && t <= now + chrono::Duration::minutes(5),
-            Range::ThisMonth => t.year() == now.year() && t.month() == now.month(),
+        let day = t.with_timezone(&Local).date_naive();
+        match self.bounds() {
+            None => true,
+            Some((a, b)) => day >= a && day <= b,
         }
     }
 }
@@ -160,6 +249,56 @@ pub fn export(
         }
     }
 
+    // By day and by month: count, revenue, cash, QRIS, discounts
+    for (sheet, key_fmt, title) in [("By day", "%Y-%m-%d", "Date"), ("By month", "%Y-%m", "Month")] {
+        let ws = wb.add_worksheet();
+        ws.set_name(sheet)?;
+        headers(
+            ws,
+            &[(title, 14.0), ("Sales", 9.0), ("Items sold", 11.0), ("Revenue", 16.0), ("Cash", 16.0), ("QRIS", 16.0), ("Discounts", 14.0), ("Average sale", 16.0)],
+            &bold,
+        )?;
+        let mut agg: BTreeMap<String, (u64, u64, i64, i64, i64)> = BTreeMap::new();
+        for s in &sales {
+            let Ok(t) = DateTime::<FixedOffset>::parse_from_rfc3339(&s.timestamp) else { continue };
+            let k = t.with_timezone(&Local).format(key_fmt).to_string();
+            let e = agg.entry(k).or_default();
+            e.0 += 1;
+            e.1 += s.lines.iter().map(|l| l.qty as u64).sum::<u64>();
+            e.2 += s.totals.total;
+            if matches!(s.payment, Payment::Cash) {
+                e.3 += s.totals.total;
+            }
+            e.4 += s.savings();
+        }
+        let mut r = 1u32;
+        let (mut tc, mut ti, mut tr_, mut tcash, mut td) = (0u64, 0u64, 0i64, 0i64, 0i64);
+        for (k, (count, items, rev, cash, disc)) in &agg {
+            ws.write_string(r, 0, k)?;
+            ws.write_number_with_format(r, 1, *count as f64, &center)?;
+            ws.write_number_with_format(r, 2, *items as f64, &center)?;
+            ws.write_number_with_format(r, 3, m(*rev), &money)?;
+            ws.write_number_with_format(r, 4, m(*cash), &money)?;
+            ws.write_number_with_format(r, 5, m(rev - cash), &money)?;
+            ws.write_number_with_format(r, 6, m(*disc), &money)?;
+            ws.write_number_with_format(r, 7, m(rev / (*count).max(1) as i64), &money)?;
+            tc += count;
+            ti += items;
+            tr_ += rev;
+            tcash += cash;
+            td += disc;
+            r += 1;
+        }
+        ws.write_string_with_format(r, 0, "TOTAL", &bold)?;
+        ws.write_number_with_format(r, 1, tc as f64, &center)?;
+        ws.write_number_with_format(r, 2, ti as f64, &center)?;
+        ws.write_number_with_format(r, 3, m(tr_), &bold_money)?;
+        ws.write_number_with_format(r, 4, m(tcash), &bold_money)?;
+        ws.write_number_with_format(r, 5, m(tr_ - tcash), &bold_money)?;
+        ws.write_number_with_format(r, 6, m(td), &bold_money)?;
+        ws.write_number_with_format(r, 7, m(tr_ / tc.max(1) as i64), &bold_money)?;
+    }
+
     // Inventory (current state, not filtered)
     {
         let ws = wb.add_worksheet();
@@ -216,13 +355,8 @@ pub fn export(
 }
 
 pub fn default_path(range: Range) -> PathBuf {
-    let tag = match range {
-        Range::Today => "today",
-        Range::Last7Days => "7days",
-        Range::ThisMonth => "month",
-        Range::All => "all",
-    };
-    crate::store::export_dir().join(format!("kasir-{tag}-{}.xlsx", Local::now().format("%Y%m%d-%H%M%S")))
+    let name = if crate::i18n::lang() == crate::i18n::Lang::En { "sales" } else { "penjualan" };
+    crate::store::export_dir().join(format!("{name}-{}-{}.xlsx", range.file_tag(), Local::now().format("%H%M%S")))
 }
 
 /// Show a file in Finder / Explorer / the file manager.
@@ -258,6 +392,18 @@ mod tests {
         let bytes = std::fs::read(&p).unwrap();
         assert_eq!(&bytes[..2], b"PK");
         assert!(Range::All.contains("2020-01-01T00:00:00+07:00"));
+        let d = |y, m, dd| NaiveDate::from_ymd_opt(y, m, dd).unwrap();
+        let today = d(2026, 12, 11); // a Friday
+        assert_eq!(Range::Yesterday.bounds_on(today), Some((d(2026, 12, 10), d(2026, 12, 10))));
+        assert_eq!(Range::ThisWeek.bounds_on(today), Some((d(2026, 12, 7), d(2026, 12, 13))));
+        assert_eq!(Range::LastWeek.bounds_on(today), Some((d(2026, 11, 30), d(2026, 12, 6))));
+        assert_eq!(Range::LastMonth.bounds_on(today), Some((d(2026, 11, 1), d(2026, 11, 30))));
+        assert_eq!(Range::Month(d(2024, 2, 10)).bounds_on(today), Some((d(2024, 2, 1), d(2024, 2, 29))));
+        assert_eq!(Range::Custom(d(2026, 12, 5), d(2026, 12, 1)).bounds_on(today), Some((d(2026, 12, 1), d(2026, 12, 5))));
+        assert_eq!(Range::Month(d(2026, 3, 9)).file_tag(), "2026-03");
+        assert_eq!(Range::Day(d(2026, 3, 9)).file_tag(), "2026-03-09");
+        assert_eq!(Range::Custom(d(2026, 3, 1), d(2026, 3, 9)).file_tag(), "2026-03-01_2026-03-09");
+        assert!(Range::Custom(d(2020, 1, 1), d(2020, 1, 1)).contains("2020-01-01T23:00:00+07:00"));
         assert!(!Range::Today.contains("2020-01-01T00:00:00+07:00"));
     }
 }

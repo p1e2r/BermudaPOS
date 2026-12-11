@@ -3971,7 +3971,7 @@ dependencies = [
 
 [[package]]
 name = "kasir"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -3982,6 +3982,7 @@ dependencies = [
  "gpui-kit",
  "hmac 0.13.0",
  "image",
+ "jiff 1.1.1",
  "qrcode",
  "rsa",
  "rust_xlsxwriter",
@@ -5523,7 +5524,7 @@ dependencies = [
 
 [[package]]
 name = "pos-setup"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "dirs 7.0.0",

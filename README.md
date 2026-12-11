@@ -19,7 +19,7 @@ Everything stays on the computer (items, sales, stock, settings, receipt designs
 - **Items:** name, optional subtitle (e.g. "30 min"), price or open price, SKU, and optional stock tracking.
 - **Inventory:** stock is deducted on every sale. You get low-stock and out-of-stock warnings, can restock or set a counted amount, and see a full stock history. Selling out-of-stock items can be blocked.
 - **Sales:** history, receipt preview and reprint.
-- **Excel export (.xlsx):** sheets for sales, sale lines, by item, inventory and stock moves.
+- **Excel export (.xlsx):** pick any period: today, yesterday, last 7 days, this/last week, this/last month, this/last year, all time, or any custom day or date range from the calendar. Sheets: sales, sale lines, by item, **by day**, **by month**, inventory and stock moves.
 - **Receipt designer (Canva-style):** drag elements onto the paper, then move and resize them. You can edit text, size, bold, mono, white-on-black, alignment, labels and "hide when zero", with undo/redo, three templates, 58/80 mm paper, a logo and images, QR codes, barcodes and {placeholders}. Receipts grow with the item count and empty elements collapse.
 - **Printing:** any ESC/POS thermal printer over the network (port 9100), a USB/serial port, a shared printer, or an installed OS printer (raw). The receipt prints as an image, so it looks exactly like the designer. Paper cut, cash drawer, copies and auto-print are supported.
 - **Config file:** export everything (settings, receipt design, images, items, sales, payment keys) to one `.posconfig` file, and import it on another PC. Your current data is backed up first.

@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::date_picker::{DatePicker, DatePickerEvent, DatePickerState, DateRangePreset};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{ActiveTheme, Disableable, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
@@ -198,6 +199,7 @@ pub struct Kasir {
     // sales tab
     sales_range: export::Range,
     dash_range: export::Range,
+    range_picker: Entity<DatePickerState>,
     sale_selected: Option<u64>,
     // settings tab
     draft: Settings,
@@ -323,6 +325,19 @@ impl Kasir {
             inputs.insert(k, state);
         }
         let draft = store.settings.clone();
+        let range_picker = cx.new(|cx| DatePickerState::range(window, cx).date_format("%d/%m/%Y"));
+        subs.push(cx.subscribe_in(&range_picker, window, |this: &mut Self, _, ev: &DatePickerEvent, _, cx| {
+            let DatePickerEvent::Change(v) = ev;
+            let conv = |d: jiff::civil::DateTime| chrono::NaiveDate::from_ymd_opt(d.year() as i32, d.month() as u32, d.day() as u32);
+            if let (Some(a), Some(b)) = (v.start().and_then(conv), v.end().and_then(conv)) {
+                this.sales_range = export::Range::Custom(a, b);
+                this.sale_selected = None;
+                cx.notify();
+            } else if let (Some(a), None) = (v.start().and_then(conv), v.end()) {
+                this.sales_range = export::Range::Day(a);
+                cx.notify();
+            }
+        }));
         let designer = Designer {
             draft: store.settings.receipt.design.clone(),
             selected: None,
@@ -350,6 +365,7 @@ impl Kasir {
             inv_filter: 0,
             sales_range: export::Range::Today,
             dash_range: export::Range::Today,
+            range_picker,
             sale_selected: None,
             draft,
             system_printers: vec![],
@@ -3283,20 +3299,46 @@ impl Kasir {
         let cash: i64 = sales.iter().filter(|s| matches!(s.payment, Payment::Cash)).map(|s| s.totals.total).sum();
         let items: u32 = sales.iter().flat_map(|s| &s.lines).map(|l| l.qty).sum();
 
-        let mut rbar = h_flex().gap_1();
-        for (i, r) in [export::Range::Today, export::Range::ThisMonth, export::Range::All].into_iter().enumerate() {
+        let mut rbar = h_flex().flex_wrap().gap_2().items_center();
+        for (i, r) in export::Range::PRESETS.into_iter().enumerate() {
+            let on = r == range;
             rbar = rbar.child(
-                Button::new(("range", i))
-                    .label(r.label())
-                    .small()
-                    .when(r == range, |b| b.primary())
-                    .when(r != range, |b| b.ghost())
+                div()
+                    .id(("range", i))
+                    .px_3()
+                    .h(px(32.))
+                    .flex()
+                    .items_center()
+                    .rounded_lg()
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .cursor_pointer()
+                    .border_1()
+                    .when(on, |d| d.bg(p.secondary_container).text_color(p.on_secondary_container).border_color(p.secondary_container))
+                    .when(!on, |d| d.border_color(p.outline).text_color(p.muted).hover(|d| d.bg(p.fg.opacity(0.08))))
+                    .child(if on { format!("✓  {}", r.label()) } else { r.label() })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.sales_range = r;
+                        this.sale_selected = None;
                         cx.notify();
                     })),
             );
         }
+        let today = chrono::Local::now().date_naive();
+        let jd = |d: chrono::NaiveDate| {
+            use chrono::Datelike;
+            jiff::civil::date(d.year() as i16, d.month() as i8, d.day() as i8)
+        };
+        let presets: Vec<DateRangePreset> = [export::Range::ThisWeek, export::Range::LastWeek, export::Range::ThisMonth, export::Range::LastMonth, export::Range::ThisYear]
+            .into_iter()
+            .filter_map(|r| r.bounds_on(today).map(|(a, b)| DateRangePreset::range(r.label(), jd(a), jd(b))))
+            .collect();
+        let custom_on = matches!(range, export::Range::Custom(..) | export::Range::Day(_) | export::Range::Month(_));
+        rbar = rbar.child(
+            div()
+                .w(px(250.))
+                .child(DatePicker::new(&self.range_picker).placeholder(if custom_on { range.label() } else { tr("Custom dates…").to_string() }).number_of_months(2).presets(presets)),
+        );
         let stat = |label: &str, v: String| {
             card(p).flex_1().gap_1().child(div().text_sm().text_color(p.muted).child(tr(label).to_string())).child(div().text_2xl().font_weight(FontWeight::BOLD).child(v))
         };
@@ -3350,14 +3392,16 @@ impl Kasir {
             .child(
                 v_flex()
                     .flex_1()
+                    .min_w_0()
                     .h_full()
                     .gap_3()
                     .child(
                         h_flex()
                             .justify_between()
                             .child(div().text_xl().font_weight(FontWeight::BOLD).child(tr("Sales")))
-                            .child(h_flex().gap_2().child(rbar).child(Button::new("xlsx").label(tr("Export Excel")).primary().on_click(cx.listener(move |this, _, _, cx| this.export_xlsx(range, cx))))),
+                            .child(Button::new("xlsx").label(ftr("Export Excel ({})", &[&range.label() as &dyn std::fmt::Display])).primary().on_click(cx.listener(move |this, _, _, cx| this.export_xlsx(range, cx)))),
                     )
+                    .child(rbar)
                     .child(
                         h_flex()
                             .gap_3()
