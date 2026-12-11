@@ -1,0 +1,46 @@
+[package]
+name = "kasir"
+license = "MIT"
+description = "BermudaPOS: native GPUI point of sale"
+repository = "https://github.com/p1e2r/BermudaPOS"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+ab_glyph = "0.2.33"
+anyhow = "1.0.105"
+barcoders = "2.0.0"
+base64 = "0.23.1"
+chrono = "0.4.46"
+dirs = "7.0.0"
+gpui-kit = "0.13.0"
+hmac = "0.13.0"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
+qrcode = { version = "0.15.0", default-features = false, features = ["std"] }
+rsa = { version = "0.10.0", features = ["pkcs1v15"] }
+rust_xlsxwriter = "0.105.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+ureq = { version = "3.6.0", default-features = false, features = ["json", "gzip", "native-tls"] }
+
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Graphics_Printing", "Win32_Graphics_Gdi", "Win32_Security"] }
+
+[workspace]
+members = [".", "installer"]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true
+
+[build-dependencies]
+winresource = "0.1"
+
+# Cross-builds of Windows from Linux/macOS: shaders compile at runtime
+# (needs debug-assertions); otherwise like release. CI on Windows uses `release`.
+[profile.cross]
+inherits = "release"
+debug-assertions = true

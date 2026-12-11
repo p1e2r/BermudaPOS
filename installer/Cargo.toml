@@ -1,0 +1,18 @@
+[package]
+name = "pos-setup"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "BermudaPOS installer"
+
+[[bin]]
+name = "pos-setup"
+path = "src/main.rs"
+
+[dependencies]
+gpui-kit = "0.13.0"
+anyhow = "1"
+dirs = "7"
+
+[build-dependencies]
+winresource = "0.1"
