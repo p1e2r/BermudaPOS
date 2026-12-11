@@ -42,15 +42,15 @@ Requires Rust 1.100 or newer.
 **Windows (app + installer):**
 
 ```
-scripts\build-windows.bat
+cargo xtask dist-windows
 ```
 
-This produces `dist\BermudaPOS-Setup.exe`, a custom Material 3 installer with the app embedded. It starts with a language choice, installs per user (no admin), adds Start-menu and desktop shortcuts and an "Apps & features" entry, and includes an uninstaller. Updating keeps all data, and uninstalling keeps data unless you tick the box. Command-line flags: `--update` (silent, used by auto-update) and `--uninstall`.
+This produces `dist\BermudaPOS-Setup.exe` and `dist\BermudaPOS-Portable.exe`. The setup is a custom Material 3 installer with the app embedded. It starts with a language choice, installs per user (no admin), adds Start-menu and desktop shortcuts and an "Apps & features" entry, and includes an uninstaller. Updating keeps all data, and uninstalling keeps data unless you tick the box. Command-line flags: `--update` (silent, used by auto-update) and `--uninstall`.
 
 **macOS:**
 
 ```
-cargo build --release -p kasir && bash scripts/bundle-macos.sh
+cargo build --release -p kasir && cargo xtask bundle-macos
 ```
 
 This produces `dist/BermudaPOS-macOS.zip`, which contains `BermudaPOS.app`.

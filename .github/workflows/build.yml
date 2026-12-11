@@ -23,16 +23,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Build app
-        run: cargo build --release -p kasir
-      - name: Build installer (app embedded)
-        shell: pwsh
-        run: |
-          $env:POS_PAYLOAD = "$PWD\target\release\kasir.exe"
-          cargo build --release -p pos-setup
-          New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item target\release\pos-setup.exe "dist\BermudaPOS-Setup.exe"
-          Copy-Item target\release\kasir.exe "dist\BermudaPOS-Portable.exe"
+      - name: Build app, installer and portable exe
+        run: cargo xtask dist-windows
       - uses: actions/upload-artifact@v4
         with:
           name: windows
@@ -45,7 +37,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release -p kasir
-      - run: bash scripts/bundle-macos.sh
+      - run: cargo xtask bundle-macos
       - uses: actions/upload-artifact@v4
         with:
           name: macos

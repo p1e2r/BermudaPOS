@@ -28,7 +28,7 @@ ureq = { version = "3.6.0", default-features = false, features = ["json", "gzip"
 windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Graphics_Printing", "Win32_Graphics_Gdi", "Win32_Security"] }
 
 [workspace]
-members = [".", "installer"]
+members = [".", "installer", "xtask"]
 
 [profile.release]
 opt-level = 3
