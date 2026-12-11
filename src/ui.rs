@@ -90,7 +90,7 @@ pub enum Tab {
 }
 
 impl Tab {
-    const ALL: [Tab; 7] = [Tab::Dashboard, Tab::Sell, Tab::Items, Tab::Inventory, Tab::Sales, Tab::Receipt, Tab::Settings];
+    const ALL: [Tab; 7] = [Tab::Sell, Tab::Dashboard, Tab::Items, Tab::Inventory, Tab::Sales, Tab::Receipt, Tab::Settings];
     fn icon(self) -> &'static str {
         match self {
             Tab::Dashboard => "app-icons/layout-dashboard.svg",
