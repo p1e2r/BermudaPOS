@@ -59,7 +59,7 @@ This produces `dist/BermudaPOS-macOS.zip`, which contains `BermudaPOS.app`.
 
 **Portable:** each release also has `BermudaPOS-Portable.exe`, the app alone with no installer. It keeps its data in the same `%APPDATA%\BermudaPOS` folder.
 
-**CI:** `.github/workflows/build.yml` builds the Windows installer and the macOS app on every push. Pushing a `v*` tag (e.g. `v0.2.0`) publishes a GitHub release with `BermudaPOS-Setup.exe` and `BermudaPOS-macOS.zip`, which is what auto-update looks for. Bump `version` in both `Cargo.toml` and `installer/Cargo.toml` before tagging.
+**CI:** `.github/workflows/build.yml` builds the Windows installer and the macOS app on every push. Each push to `main` with a new `version` in `Cargo.toml` publishes release `v<version>` with `BermudaPOS-Setup.exe`, `BermudaPOS-Portable.exe` and `BermudaPOS-macOS.zip` (what auto-update looks for). To ship an update, bump `version` in `Cargo.toml` and `installer/Cargo.toml` and push.
 
 **Tests:** `cargo test --lib` covers money, receipts and rendering, discounts, the printer transports, the payment signatures, the store, export and the config file.
 
