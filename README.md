@@ -23,6 +23,8 @@ Everything stays on the computer (items, sales, stock, settings, receipt designs
 - **Receipt designer (Canva-style):** drag elements onto the paper, then move and resize them. You can edit text, size, bold, mono, white-on-black, alignment, labels and "hide when zero", with undo/redo, three templates, 58/80 mm paper, a logo and images, QR codes, barcodes and {placeholders}. Receipts grow with the item count and empty elements collapse.
 - **Printing:** any ESC/POS thermal printer over the network (port 9100), a USB/serial port, a shared printer, or an installed OS printer (raw). The receipt prints as an image, so it looks exactly like the designer. Paper cut, cash drawer, copies and auto-print are supported.
 - **Config file:** export everything (settings, receipt design, images, items, sales, payment keys) to one `.posconfig` file, and import it on another PC. Your current data is backed up first.
+- **Web dashboard (optional):** sign in from any browser with a username and password to see the dashboard and sales, add and edit items and prices, export Excel and change settings. It's a Material 3 web app written in Rust and compiled to WebAssembly, served by the POS itself on `127.0.0.1` only.
+- **Cloudflare Tunnel, built in:** paste your tunnel token and domain in Settings and the dashboard is reachable at `https://your-domain`. The tunnel client is part of the app (Rust, QUIC + Cap'n Proto, the same protocol as `cloudflared`), so nothing else is installed or run. It needs outgoing UDP port 7844.
 - **Look:** Material 3 colour roles and shapes, Roboto, a collapsible navigation rail/drawer, and light and dark mode (sun/moon button).
 
 ## Where data lives
@@ -47,10 +49,12 @@ cargo xtask dist-windows
 
 This produces `dist\BermudaPOS-Setup.exe` and `dist\BermudaPOS-Portable.exe`. The setup is a custom Material 3 installer with the app embedded. It starts with a language choice, installs per user (no admin), adds Start-menu and desktop shortcuts and an "Apps & features" entry, and includes an uninstaller. Updating keeps all data, and uninstalling keeps data unless you tick the box. Command-line flags: `--update` (silent, used by auto-update) and `--uninstall`.
 
+Both build commands first build the web dashboard (`cargo xtask web`), which needs `rustup target add wasm32-unknown-unknown` and `cargo install wasm-bindgen-cli --version 0.2.130`. A plain `cargo build` without it works too: the app then says the web dashboard isn't included.
+
 **macOS:**
 
 ```
-cargo build --release -p kasir && cargo xtask bundle-macos
+cargo xtask bundle-macos
 ```
 
 This produces `dist/BermudaPOS-macOS.zip`, which contains `BermudaPOS.app`.
@@ -61,7 +65,17 @@ This produces `dist/BermudaPOS-macOS.zip`, which contains `BermudaPOS.app`.
 
 **CI:** `.github/workflows/build.yml` builds the Windows installer and the macOS app on every push. Each push to `main` with a new `version` in `Cargo.toml` publishes release `v<version>` with `BermudaPOS-Setup.exe`, `BermudaPOS-Portable.exe` and `BermudaPOS-macOS.zip` (what auto-update looks for). To ship an update, bump `version` in `Cargo.toml` and `installer/Cargo.toml` and push.
 
-**Tests:** `cargo test --lib` covers money, receipts and rendering, discounts, the printer transports, the payment signatures, the store, export and the config file.
+**Tests:** `cargo test --lib` covers money, receipts and rendering, discounts, the printer transports, the payment signatures, the store, export, the config file, the web API (login, sessions, items, settings, export) and the tunnel protocol (token parsing, registration RPC against a fake edge, request/response framing).
+
+**Code layout:** everything is Rust. `src/` is the app, `web/` the WebAssembly dashboard, `installer/` the setup, `xtask/` the build helpers. `src/cfgen/` holds Rust generated once from Cloudflare's tunnel schema (`capnpc-rust`); it isn't regenerated during builds.
+
+## Web dashboard setup
+
+1. In Cloudflare Zero Trust → **Networks → Tunnels**, create a tunnel ("Cloudflared" type) and copy its token. You don't need to run the install command it shows.
+2. In the tunnel's **Public hostnames**, add your domain (e.g. `pos.yourstore.com`) with service **HTTP** and URL `localhost:17865` (or the port set in the app).
+3. In the POS: **Settings → Web dashboard (Cloudflare)**: set a username and password (8+ characters), paste the token, enter the domain, turn it on and **Save settings**. The status turns to *Online* when Cloudflare accepts the connection.
+
+Without a token the dashboard still runs, but only at `http://localhost:17865` on that computer. Passwords are stored as PBKDF2-SHA256 hashes. Sessions use an HttpOnly, SameSite=Strict cookie, and failed logins are rate-limited. Payment API keys can't be seen or changed from the web.
 
 ## QRIS setup notes
 

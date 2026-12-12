@@ -22,7 +22,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen-cli@0.2.130
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            web -> target
       - name: Build app, installer and portable exe
         run: cargo xtask dist-windows
       - uses: actions/upload-artifact@v4
@@ -35,9 +44,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen-cli@0.2.130
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release -p kasir
-      - run: cargo xtask bundle-macos
+        with:
+          workspaces: |
+            . -> target
+            web -> target
+      - name: Build web dashboard, app and .app bundle
+        run: cargo xtask bundle-macos
       - uses: actions/upload-artifact@v4
         with:
           name: macos

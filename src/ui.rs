@@ -213,6 +213,28 @@ pub struct Kasir {
     /// Welcome tutorial step (None = hidden).
     tour: Option<u8>,
     update: UpdateState,
+    remote: RemoteState,
+}
+
+/// The web dashboard server and its Cloudflare tunnel.
+#[derive(Default)]
+struct RemoteState {
+    server: Option<kasir::remote::Server>,
+    sessions: kasir::remote::Sessions,
+    tunnel: kasir::tunnel::Tunnel,
+    /// Token + port the tunnel was started with.
+    tunnel_for: Option<(String, u16)>,
+    last_status: Option<kasir::tunnel::Status>,
+    error: Option<String>,
+    /// The web dashboard changed data: refresh the settings inputs on next render.
+    reload_inputs: bool,
+}
+
+/// "https://pos.example.com/" → "pos.example.com"
+fn clean_domain(d: &str) -> String {
+    let d = d.trim();
+    let d = d.strip_prefix("https://").or_else(|| d.strip_prefix("http://")).unwrap_or(d);
+    d.trim_end_matches('/').to_string()
 }
 
 #[derive(Clone)]
@@ -263,6 +285,12 @@ const FIELDS: &[(&str, &str, bool)] = &[
     ("pr_system", "Printer name", false),
     ("pr_copies", "1", false),
     ("pr_feed", "3", false),
+    // remote dashboard
+    ("rm_user", "admin", false),
+    ("rm_pass", "New password (min. 8 characters)", true),
+    ("rm_token", "eyJhIjoi…", true),
+    ("rm_domain", "pos.example.com", false),
+    ("rm_port", "17865", false),
     // payments
     ("pay_expiry", "10", false),
     ("doku_client", "Client ID (BRN-…)", false),
@@ -377,6 +405,7 @@ impl Kasir {
             printing: false,
             tour: None,
             update: UpdateState::Idle,
+            remote: RemoteState::default(),
         };
         this.load_settings_inputs(window, cx);
         if !this.store.settings.onboarded {
@@ -385,6 +414,7 @@ impl Kasir {
         if this.store.settings.auto_update && std::env::var("KASIR_NO_UPDATE").is_err() {
             this.check_updates(false, cx);
         }
+        this.sync_remote(cx);
         if let Ok(tab) = std::env::var("KASIR_TAB") {
             // Used for screenshots / demos: open straight on a tab.
             this.tab = match tab.as_str() {
@@ -447,6 +477,90 @@ impl Kasir {
             });
         })
         .detach();
+    }
+
+    /// Start/stop the web dashboard server and tunnel to match the settings.
+    fn sync_remote(&mut self, cx: &mut Context<Self>) {
+        let rs = self.store.settings.remote.clone();
+        let want = rs.enabled && !rs.password_hash.is_empty();
+        if !want {
+            self.remote.server = None;
+            self.remote.tunnel.stop();
+            self.remote.tunnel_for = None;
+            self.remote.sessions.clear();
+            self.remote.error = None;
+            return;
+        }
+        if self.remote.server.as_ref().map(|s| s.port) != Some(rs.port) {
+            self.remote.server = None;
+            let (tx, rx) = async_channel::unbounded::<kasir::remote::Job>();
+            match kasir::remote::start(rs.port, tx) {
+                Ok(server) => {
+                    self.remote.server = Some(server);
+                    self.remote.error = None;
+                    // Answer API calls here, on the UI thread, with the live data.
+                    cx.spawn(async move |this, cx| {
+                        while let Ok(job) = rx.recv().await {
+                            let alive = this.update(cx, |this, cx| {
+                                let r = kasir::remote::handle(&mut this.store, &mut this.remote.sessions, &job.req);
+                                if r.changed {
+                                    this.on_remote_change(cx);
+                                }
+                                let _ = job.reply.send(r);
+                            });
+                            if alive.is_err() {
+                                break;
+                            }
+                        }
+                    })
+                    .detach();
+                }
+                Err(e) => self.remote.error = Some(e.to_string()),
+            }
+        }
+        let tunnel_key = (!rs.tunnel_token.is_empty()).then(|| (rs.tunnel_token.clone(), rs.port));
+        if tunnel_key != self.remote.tunnel_for {
+            self.remote.tunnel.stop();
+            self.remote.tunnel_for = None;
+            if let Some((token, port)) = tunnel_key.clone() {
+                match self.remote.tunnel.start(&token, port) {
+                    Ok(()) => {
+                        self.remote.tunnel_for = tunnel_key;
+                        self.watch_tunnel(cx);
+                    }
+                    Err(e) => self.remote.error = Some(e.to_string()),
+                }
+            }
+        }
+    }
+
+    /// Repaint when the tunnel's status changes.
+    fn watch_tunnel(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(700)).await;
+                let keep = this.update(cx, |this, cx| {
+                    let st = this.remote.tunnel.status();
+                    if this.remote.last_status.as_ref() != Some(&st) {
+                        this.remote.last_status = Some(st);
+                        cx.notify();
+                    }
+                    this.remote.tunnel.is_running()
+                });
+                if !matches!(keep, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Items or settings were changed from the web dashboard.
+    fn on_remote_change(&mut self, cx: &mut Context<Self>) {
+        kasir::i18n::set_lang(if self.store.settings.language == "en" { kasir::i18n::Lang::En } else { kasir::i18n::Lang::Id });
+        self.remote.reload_inputs = true;
+        self.designer.dirty = true;
+        cx.notify();
     }
 
     fn cur(&self) -> &Currency {
@@ -942,6 +1056,11 @@ impl Kasir {
             ("pr_copies", s.printer.copies.to_string()),
             ("pr_feed", s.printer.feed_lines.to_string()),
             ("pay_expiry", p.expiry_minutes.to_string()),
+            ("rm_user", s.remote.username.clone()),
+            ("rm_pass", String::new()),
+            ("rm_token", s.remote.tunnel_token.clone()),
+            ("rm_domain", s.remote.domain.clone()),
+            ("rm_port", s.remote.port.to_string()),
             ("disc_presets", s.discounts.presets.iter().map(|v| pct_label(*v).trim_end_matches('%').to_string()).collect::<Vec<_>>().join(", ")),
             ("disc_max", pct_label(s.discounts.max_pct).trim_end_matches('%').to_string()),
             ("doku_client", p.doku.client_id.clone()),
@@ -999,6 +1118,10 @@ impl Kasir {
             .collect();
         s.discounts.presets = presets;
         s.discounts.max_pct = v("disc_max").parse::<f32>().unwrap_or(100.0).clamp(0.0, 100.0);
+        s.remote.username = v("rm_user");
+        s.remote.tunnel_token = kasir::tunnel::clean_token(&v("rm_token"));
+        s.remote.domain = clean_domain(&v("rm_domain"));
+        s.remote.port = v("rm_port").parse().ok().filter(|p: &u16| *p >= 1024).unwrap_or(17865);
         let p = &mut s.payments;
         p.expiry_minutes = v("pay_expiry").parse().unwrap_or(10).clamp(1, 120);
         p.doku.client_id = v("doku_client");
@@ -1030,7 +1153,25 @@ impl Kasir {
     }
 
     fn save_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let s = self.collect_settings(cx);
+        let mut s = self.collect_settings(cx);
+        let new_pass = self.val("rm_pass", cx);
+        if !new_pass.is_empty() {
+            if new_pass.chars().count() < 8 {
+                self.toast(tr("The dashboard password needs at least 8 characters."), true, cx);
+                return;
+            }
+            s.remote.password_hash = kasir::remote::hash_password(&new_pass);
+            self.remote.sessions.clear();
+            self.set("rm_pass", "", window, cx);
+        }
+        if s.remote.enabled && s.remote.password_hash.is_empty() {
+            self.toast(tr("Set a dashboard password first."), true, cx);
+            return;
+        }
+        if s.remote.enabled && !s.remote.tunnel_token.is_empty() && !kasir::tunnel::token_looks_valid(&s.remote.tunnel_token) {
+            self.toast(tr("That doesn't look like a Cloudflare Tunnel token."), true, cx);
+            return;
+        }
         let dark_changed = s.dark_mode != self.store.settings.dark_mode;
         self.store.settings = s.clone();
         self.draft = s;
@@ -1042,6 +1183,7 @@ impl Kasir {
             apply_theme(self.store.settings.dark_mode, Some(window), cx);
         }
         self.designer.dirty = true;
+        self.sync_remote(cx);
     }
 
     fn export_config(&mut self, cx: &mut Context<Self>) {
@@ -1503,6 +1645,9 @@ fn card(p: &Pal) -> Div {
 
 impl Render for Kasir {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.remote.reload_inputs) {
+            self.load_settings_inputs(window, cx);
+        }
         let p = pal(cx, self.store.settings.dark_mode);
         let body = match self.tab {
             Tab::Dashboard => self.render_dashboard(&p, cx).into_any_element(),
@@ -4075,6 +4220,69 @@ impl Kasir {
                 cx.open_url(&format!("file://{}", d.display()));
             })));
 
+        // Web dashboard over Cloudflare Tunnel
+        let rs = &self.store.settings.remote;
+        let port = rs.port;
+        let (status_text, status_color): (String, Hsla) = if !rs.enabled {
+            (tr("Off").to_string(), p.muted)
+        } else if let Some(e) = &self.remote.error {
+            (e.clone(), p.danger)
+        } else if rs.tunnel_token.is_empty() {
+            (ftr("Running on this computer only: http://localhost:{}", &[&port as &dyn std::fmt::Display]), p.muted)
+        } else {
+            match self.remote.tunnel.status() {
+                kasir::tunnel::Status::Online(locs) => (ftr("Online through Cloudflare ({})", &[&locs.join(", ") as &dyn std::fmt::Display]), p.success),
+                kasir::tunnel::Status::Connecting => (tr("Connecting to Cloudflare…").to_string(), p.muted),
+                kasir::tunnel::Status::Error(e) => (e, p.danger),
+                kasir::tunnel::Status::Off => (tr("Off").to_string(), p.muted),
+            }
+        };
+        let link = if rs.enabled && !rs.domain.is_empty() && !rs.tunnel_token.is_empty() {
+            format!("https://{}", rs.domain)
+        } else {
+            format!("http://localhost:{port}")
+        };
+        let remote = card(p)
+            .child(div().text_lg().font_weight(FontWeight::BOLD).child(tr("Web dashboard (Cloudflare)")))
+            .child(div().text_sm().text_color(p.muted).child(tr("Check sales, edit items and prices, and change settings from any browser. Signs in with the username and password below.")))
+            .when(!kasir::remote::web_app_built(), |c| c.child(div().text_sm().text_color(p.danger).child(tr("This build doesn't include the web dashboard."))))
+            .child(Switch::new("rm-on").label(tr("Turn on web dashboard")).checked(d.remote.enabled).on_click(cx.listener(|this, v: &bool, _, cx| {
+                this.draft.remote.enabled = *v;
+                cx.notify();
+            })))
+            .child(
+                h_flex()
+                    .gap_3()
+                    .child(div().flex_1().child(field(p, tr("Username"), Input::new(self.input("rm_user")))))
+                    .child(div().flex_1().child(field(
+                        p,
+                        if rs.password_hash.is_empty() { tr("Password") } else { tr("New password (leave empty to keep)") },
+                        Input::new(self.input("rm_pass")).mask_toggle(),
+                    ))),
+            )
+            .child(section_title(p, tr("Cloudflare Tunnel")))
+            .child(field(p, tr("Tunnel token"), Input::new(self.input("rm_token")).mask_toggle()))
+            .child(
+                h_flex()
+                    .gap_3()
+                    .child(div().flex_1().child(field(p, tr("Domain"), Input::new(self.input("rm_domain")))))
+                    .child(div().w(px(110.)).child(field(p, tr("Local port"), Input::new(self.input("rm_port"))))),
+            )
+            .child(div().text_xs().text_color(p.muted).child(ftr(
+                "In Cloudflare Zero Trust → Networks → Tunnels: create a tunnel and copy its token, then add a public hostname for your domain with service HTTP and URL localhost:{}. Paste both here and save. Nothing else needs to be installed.",
+                &[&port as &dyn std::fmt::Display],
+            )))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(div().size(px(10.)).rounded_full().bg(status_color).flex_none())
+                    .child(div().flex_1().min_w_0().text_sm().text_color(status_color).child(status_text))
+                    .when(rs.enabled, |d| {
+                        d.child(Button::new("rm-open").label(tr("Open")).small().on_click(cx.listener(move |_, _, _, cx| cx.open_url(&link))))
+                    }),
+            );
+
         v_flex()
             .size_full()
             .child(
@@ -4091,12 +4299,6 @@ impl Kasir {
                             .gap_2()
                             .child(Button::new("revert").label(tr("Revert")).ghost().on_click(cx.listener(|this, _, window, cx| {
                                 this.load_settings_inputs(window, cx);
-        if !this.store.settings.onboarded {
-            this.tour = Some(0);
-        }
-        if this.store.settings.auto_update && std::env::var("KASIR_NO_UPDATE").is_err() {
-            this.check_updates(false, cx);
-        }
                                 cx.notify();
                             })))
                             .child(Button::new("save-settings").label(tr("Save settings")).primary().on_click(cx.listener(|this, _, window, cx| this.save_settings(window, cx)))),
@@ -4109,7 +4311,7 @@ impl Kasir {
                         .gap_6()
                         .items_start()
                         .child(v_flex().flex_1().min_w_0().gap_6().child(store).child(look).child(updates).child(other))
-                        .child(v_flex().flex_1().min_w_0().gap_6().child(printer).child(payments)),
+                        .child(v_flex().flex_1().min_w_0().gap_6().child(printer).child(payments).child(remote)),
                 ),
             )
     }

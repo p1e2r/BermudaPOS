@@ -1,3 +1,4 @@
 /target
 /dist
 *.posconfig
+/web/target

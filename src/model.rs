@@ -741,9 +741,32 @@ impl HeaderStyle {
     }
 }
 
+/// Web dashboard reached through a Cloudflare Tunnel.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct RemoteSettings {
+    pub enabled: bool,
+    pub username: String,
+    /// "pbkdf2-sha256$iterations$salt_b64$hash_b64"; empty = not set yet.
+    pub password_hash: String,
+    /// Cloudflare Tunnel token (from Zero Trust → Networks → Tunnels).
+    pub tunnel_token: String,
+    /// Public hostname routed to this PC, e.g. pos.example.com.
+    pub domain: String,
+    /// Local port the dashboard listens on (127.0.0.1 only).
+    pub port: u16,
+}
+
+impl Default for RemoteSettings {
+    fn default() -> Self {
+        Self { enabled: false, username: "admin".into(), password_hash: String::new(), tunnel_token: String::new(), domain: String::new(), port: 17865 }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Settings {
+    pub remote: RemoteSettings,
     /// "id" (Bahasa Indonesia) or "en".
     pub language: String,
     /// The welcome tutorial has been finished or skipped.
@@ -769,6 +792,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            remote: RemoteSettings::default(),
             language: "id".into(),
             onboarded: false,
             auto_update: true,

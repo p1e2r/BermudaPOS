@@ -2,6 +2,9 @@
 //!
 //! cargo xtask dist-windows   app + installer → dist/BermudaPOS-Setup.exe, dist/BermudaPOS-Portable.exe
 //! cargo xtask bundle-macos   app → dist/BermudaPOS.app and dist/BermudaPOS-macOS.zip
+//! cargo xtask web            web dashboard (Rust → WASM) → target/web-dist, embedded by the app build
+//!
+//! dist-windows and bundle-macos build the web dashboard first.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, exit};
@@ -40,7 +43,24 @@ fn dist() -> PathBuf {
     d
 }
 
+/// Build the web dashboard: `web/` for wasm32, then wasm-bindgen generates its
+/// loader (nothing generated is committed). Needs the `wasm32-unknown-unknown`
+/// target and `wasm-bindgen-cli` 0.2.130.
+fn web() {
+    let mut c = cargo();
+    c.args(["build", "--release", "--target", "wasm32-unknown-unknown", "--manifest-path", "web/Cargo.toml"]);
+    run(c);
+    let wasm = root().join("web/target/wasm32-unknown-unknown/release/bermuda_web.wasm");
+    let out = root().join("target/web-dist");
+    let _ = std::fs::remove_dir_all(&out);
+    let mut c = Command::new("wasm-bindgen");
+    c.arg("--target").arg("web").arg("--no-typescript").arg("--out-dir").arg(&out).arg(&wasm);
+    run(c);
+    println!("Built target/web-dist (web dashboard)");
+}
+
 fn dist_windows() {
+    web();
     let mut c = cargo();
     c.args(["build", "--release", "-p", "kasir"]);
     run(c);
@@ -55,12 +75,11 @@ fn dist_windows() {
 }
 
 fn bundle_macos() {
+    web();
     let bin = root().join("target/release/kasir");
-    if !bin.exists() {
-        let mut c = cargo();
-        c.args(["build", "--release", "-p", "kasir"]);
-        run(c);
-    }
+    let mut c = cargo();
+    c.args(["build", "--release", "-p", "kasir"]);
+    run(c);
     let v = version();
     let app = dist().join("BermudaPOS.app");
     let _ = std::fs::remove_dir_all(&app);
@@ -102,8 +121,9 @@ fn main() {
     match std::env::args().nth(1).as_deref() {
         Some("dist-windows") => dist_windows(),
         Some("bundle-macos") => bundle_macos(),
+        Some("web") => web(),
         _ => {
-            eprintln!("usage: cargo xtask <dist-windows | bundle-macos>");
+            eprintln!("usage: cargo xtask <dist-windows | bundle-macos | web>");
             exit(2);
         }
     }

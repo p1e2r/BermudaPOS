@@ -1,0 +1,32 @@
+[package]
+name = "bermuda-web"
+version = "0.2.0"
+edition = "2024"
+license = "MIT"
+description = "BermudaPOS web dashboard (Rust compiled to WebAssembly)"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+leptos = { version = "0.8", features = ["csr"] }
+wasm-bindgen = "=0.2.130"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = ["Document", "Element", "HtmlElement", "HtmlHeadElement", "Window", "Storage", "Location", "MediaQueryList", "HtmlInputElement", "HtmlSelectElement", "Url", "UrlSearchParams"] }
+gloo-net = { version = "0.6", default-features = false, features = ["http", "json"] }
+gloo-timers = { version = "0.3", features = ["futures"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+
+[workspace]
