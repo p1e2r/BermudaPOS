@@ -59,19 +59,45 @@ fn web() {
     println!("Built target/web-dist (web dashboard)");
 }
 
+/// XZ-compress a file next to itself (`<file>.xz`); returns the path and the original size.
+fn compress(path: &Path) -> (PathBuf, u64) {
+    use std::io::Write;
+    let data = std::fs::read(path).expect("read payload");
+    let out = path.with_extension("exe.xz");
+    let mut opts = lzma_rust2::XzOptions::with_preset(6);
+    opts.set_block_size(None);
+    let file = std::io::BufWriter::new(std::fs::File::create(&out).unwrap());
+    let mut w = lzma_rust2::XzWriter::new(file, opts).unwrap();
+    w.write_all(&data).unwrap();
+    w.finish().unwrap().flush().unwrap();
+    let packed = std::fs::metadata(&out).unwrap().len();
+    println!("Compressed app: {} MB -> {} MB", data.len() >> 20, packed >> 20);
+    (out, data.len() as u64)
+}
+
 fn dist_windows() {
     web();
+    // One cargo run for both, so shared crates are compiled once.
     let mut c = cargo();
-    c.args(["build", "--release", "-p", "kasir"]);
+    c.args(["build", "--release", "-p", "kasir", "-p", "pos-setup"]);
     run(c);
     let exe = root().join("target/release/kasir.exe");
-    let mut c = cargo();
-    c.args(["build", "--release", "-p", "pos-setup"]).env("POS_PAYLOAD", &exe);
-    run(c);
     let d = dist();
-    std::fs::copy(root().join("target/release/pos-setup.exe"), d.join("BermudaPOS-Setup.exe")).unwrap();
+    attach_payload(&root().join("target/release/pos-setup.exe"), &exe, &d.join("BermudaPOS-Setup.exe"));
     std::fs::copy(&exe, d.join("BermudaPOS-Portable.exe")).unwrap();
     println!("Built dist/BermudaPOS-Setup.exe and dist/BermudaPOS-Portable.exe");
+}
+
+/// Setup = installer program + XZ-compressed app + footer (read by the installer's `payload()`).
+fn attach_payload(stub: &Path, app: &Path, out: &Path) {
+    let (xz, size) = compress(app);
+    let packed = std::fs::read(&xz).unwrap();
+    let mut setup = std::fs::read(stub).unwrap();
+    setup.extend_from_slice(&packed);
+    setup.extend_from_slice(&size.to_le_bytes());
+    setup.extend_from_slice(&(packed.len() as u64).to_le_bytes());
+    setup.extend_from_slice(b"BPOSAPP1");
+    std::fs::write(out, setup).unwrap();
 }
 
 fn bundle_macos() {
@@ -126,5 +152,37 @@ fn main() {
             eprintln!("usage: cargo xtask <dist-windows | bundle-macos | web>");
             exit(2);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn payload_roundtrip() {
+        use std::io::Read;
+        let dir = std::env::temp_dir().join(format!("bpos-xz-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("app.exe");
+        let data: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8 ^ (i >> 13) as u8).collect();
+        std::fs::write(&exe, &data).unwrap();
+        let (xz, size) = super::compress(&exe);
+        assert_eq!(size, data.len() as u64);
+        let packed = std::fs::read(&xz).unwrap();
+        assert!(packed.len() < data.len() / 4);
+        let mut out = vec![];
+        lzma_rust2::XzReader::new(&packed[..], false).read_to_end(&mut out).unwrap();
+        assert_eq!(out, data);
+        // Attached to a stub: footer layout as the installer reads it.
+        let stub = dir.join("stub.exe");
+        std::fs::write(&stub, b"MZ-stub").unwrap();
+        let setup = dir.join("setup.exe");
+        super::attach_payload(&stub, &exe, &setup);
+        let s = std::fs::read(&setup).unwrap();
+        let n = s.len();
+        assert_eq!(&s[n - 8..], b"BPOSAPP1");
+        assert_eq!(u64::from_le_bytes(s[n - 24..n - 16].try_into().unwrap()), data.len() as u64);
+        let packed_len = u64::from_le_bytes(s[n - 16..n - 8].try_into().unwrap()) as usize;
+        assert_eq!(&s[..n - 24 - packed_len], b"MZ-stub");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

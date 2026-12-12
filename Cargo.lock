@@ -4218,7 +4218,7 @@ dependencies = [
 
 [[package]]
 name = "kasir"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -4495,6 +4495,15 @@ checksum = "5c463f9c428b7fc5ec885dcd39ce4aa61e29111d0e33483f6f98c74e89d8621e"
 dependencies = [
  "lyon_geom",
  "num-traits",
+]
+
+[[package]]
+name = "lzma-rust2"
+version = "0.26.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77b1ef24c57b441d91c7f70c72848ba55b1cf17838843d0a4ea75a9115284221"
+dependencies = [
+ "sha2 0.11.3",
 ]
 
 [[package]]
@@ -5816,12 +5825,13 @@ dependencies = [
 
 [[package]]
 name = "pos-setup"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "bpos-winres",
  "dirs 7.0.0",
  "gpui-kit",
+ "lzma-rust2",
 ]
 
 [[package]]
@@ -9272,6 +9282,9 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 [[package]]
 name = "xtask"
 version = "0.1.0"
+dependencies = [
+ "lzma-rust2",
+]
 
 [[package]]
 name = "xxhash-rust"

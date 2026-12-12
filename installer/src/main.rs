@@ -24,7 +24,48 @@ use gpui_kit::*;
 
 pub const APP_NAME: &str = "BermudaPOS";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-pub static PAYLOAD: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/payload.bin"));
+/// The app, attached to the end of this setup program by `cargo xtask
+/// dist-windows`: `[app.exe as XZ][unpacked size: u64][packed size: u64][PAYLOAD_MAGIC]`.
+/// Empty for a plain `cargo build` (preview installer).
+pub struct Payload {
+    pub packed: Vec<u8>,
+    pub size: u64,
+    /// Length of the setup program without the attached app.
+    pub stub_len: u64,
+}
+
+pub const PAYLOAD_MAGIC: &[u8; 8] = b"BPOSAPP1";
+
+pub fn payload() -> &'static Payload {
+    static P: std::sync::OnceLock<Payload> = std::sync::OnceLock::new();
+    P.get_or_init(|| read_payload().unwrap_or(Payload { packed: vec![], size: 0, stub_len: 0 }))
+}
+
+fn read_payload() -> Option<Payload> {
+    read_payload_from(&std::env::current_exe().ok()?)
+}
+
+fn read_payload_from(path: &std::path::Path) -> Option<Payload> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    if len < 24 {
+        return None;
+    }
+    let mut footer = [0u8; 24];
+    f.seek(SeekFrom::Start(len - 24)).ok()?;
+    f.read_exact(&mut footer).ok()?;
+    if &footer[16..] != PAYLOAD_MAGIC {
+        return None;
+    }
+    let size = u64::from_le_bytes(footer[0..8].try_into().ok()?);
+    let packed_len = u64::from_le_bytes(footer[8..16].try_into().ok()?);
+    let stub_len = len.checked_sub(24 + packed_len)?;
+    let mut packed = vec![0u8; packed_len as usize];
+    f.seek(SeekFrom::Start(stub_len)).ok()?;
+    f.read_exact(&mut packed).ok()?;
+    Some(Payload { packed, size, stub_len })
+}
 static ICON: &[u8] = include_bytes!("../../assets/icon/icon-256.png");
 
 fn hex(c: u32) -> Hsla {
@@ -397,7 +438,7 @@ impl Render for Setup {
                         })))
                         .child(filled_btn("go", verb).w(px(180.)).on_click(cx.listener(|this, _, _, cx| this.run(cx)))),
                 )
-                .when(PAYLOAD.is_empty() && self.mode != Mode::Uninstall, |d| {
+                .when(payload().packed.is_empty() && self.mode != Mode::Uninstall, |d| {
                     d.child(div().text_xs().text_color(hex(0xf5c26b)).child(self.tr("Preview build: no app inside this installer.").to_string()))
                 })
                 .into_any_element(),
@@ -600,4 +641,39 @@ fn main() {
         cx.on_window_closed(|cx, _| cx.quit()).detach();
         cx.activate(true);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn reads_attached_payload() {
+        use std::io::Read;
+        let dir = std::env::temp_dir().join(format!("bpos-setup-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let app = b"hello app ".repeat(1000);
+        // Same bytes the installer would get from `cargo xtask dist-windows`, made with the xz tool.
+        let raw = dir.join("app.bin");
+        std::fs::write(&raw, &app).unwrap();
+        let ok = std::process::Command::new("xz").args(["-k", "-f", "-6"]).arg(&raw).status();
+        if !matches!(ok, Ok(s) if s.success()) {
+            eprintln!("xz not installed; skipping");
+            return;
+        }
+        let packed = std::fs::read(dir.join("app.bin.xz")).unwrap();
+        let mut setup = b"MZ-stub".to_vec();
+        setup.extend_from_slice(&packed);
+        setup.extend_from_slice(&(app.len() as u64).to_le_bytes());
+        setup.extend_from_slice(&(packed.len() as u64).to_le_bytes());
+        setup.extend_from_slice(super::PAYLOAD_MAGIC);
+        let path = dir.join("setup.exe");
+        std::fs::write(&path, &setup).unwrap();
+        let p = super::read_payload_from(&path).unwrap();
+        assert_eq!((p.size, p.stub_len), (app.len() as u64, 7));
+        let mut out = vec![];
+        lzma_rust2::XzReader::new(&p.packed[..], false).read_to_end(&mut out).unwrap();
+        assert_eq!(out, app);
+        std::fs::write(&path, b"MZ-no-payload-here-at-all-xxxxxxxx").unwrap();
+        assert!(super::read_payload_from(&path).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

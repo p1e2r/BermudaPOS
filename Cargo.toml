@@ -3,7 +3,7 @@ name = "kasir"
 license = "MIT"
 description = "BermudaPOS: native GPUI point of sale"
 repository = "https://github.com/p1e2r/BermudaPOS"
-version = "0.2.3"
+version = "0.2.4"
 edition = "2024"
 
 [dependencies]
@@ -45,14 +45,29 @@ members = [".", "installer", "xtask", "winres"]
 # The web dashboard is built separately for wasm32 by `cargo xtask web`.
 exclude = ["web", "vendor"]
 
+# Faster everyday builds: line numbers in backtraces, no full debug info
+# for dependencies (much less to write and link).
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+# Size-optimised: on a clean build this measured 22% smaller (57.5 → 44.9 MB
+# on Linux) and 19% faster to compile than opt-level 3 with 4 codegen units.
+# Drawing runs on the GPU, so the UI stays as fast.
 [profile.release]
-opt-level = 3
+opt-level = "s"
 lto = "thin"
-codegen-units = 4
+codegen-units = 16
 strip = true
 
 [build-dependencies]
 bpos-winres = { path = "winres" }
+
+# `cargo xtask` runs in the dev profile; keep its XZ compression fast.
+[profile.dev.package.lzma-rust2]
+opt-level = 3
 
 # Cross-builds of Windows from Linux/macOS: shaders compile at runtime
 # (needs debug-assertions); otherwise like release. CI on Windows uses `release`.

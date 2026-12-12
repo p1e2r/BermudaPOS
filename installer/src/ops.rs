@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 
-use crate::{APP_NAME, PAYLOAD, VERSION};
+use crate::{APP_NAME, VERSION, payload};
 
 pub const EXE_NAME: &str = "BermudaPOS.exe";
 pub const UNINSTALLER: &str = "Uninstall.exe";
@@ -57,24 +57,42 @@ pub fn install(o: &Options, tx: &Sender<Progress>) -> Result<()> {
         let exe = o.dir.join(EXE_NAME);
         // Write to a temp name then swap, so a failed copy never leaves half an app.
         let tmp = o.dir.join("BermudaPOS.exe.new");
-        let total = PAYLOAD.len().max(1);
+        let p = payload();
+        let total = p.size.max(1);
         {
-            use std::io::Write;
+            use std::io::{Read, Write};
             let mut f = std::fs::File::create(&tmp).with_context(|| format!("Can't write to {}", o.dir.display()))?;
-            for (i, chunk) in PAYLOAD.chunks(1 << 20).enumerate() {
-                f.write_all(chunk)?;
-                let done = ((i + 1) << 20).min(total) as f32 / total as f32;
+            // A preview build has no app inside.
+            let packed: &[u8] = &p.packed;
+            let mut xz: Box<dyn Read> = if packed.is_empty() { Box::new(std::io::empty()) } else { Box::new(lzma_rust2::XzReader::new(packed, false)) };
+            let mut buf = vec![0u8; 1 << 20];
+            let mut written = 0u64;
+            loop {
+                let n = xz.read(&mut buf).context("The installer is damaged (couldn't unpack the app)")?;
+                if n == 0 {
+                    break;
+                }
+                f.write_all(&buf[..n])?;
+                written += n as u64;
+                let done = (written as f32 / total as f32).min(1.0);
                 let _ = tx.send(Progress::Step(0.3 + 0.45 * done, "Copying files…".into()));
             }
             f.flush()?;
+            if written != p.size {
+                let _ = std::fs::remove_file(&tmp);
+                anyhow::bail!("The installer is damaged (the app is incomplete)");
+            }
         }
         let _ = std::fs::remove_file(&exe);
         std::fs::rename(&tmp, &exe).context("Couldn't replace the old version (is it still running?)")?;
-        // The uninstaller is this setup program itself.
+        // The uninstaller is this setup program, without the attached app.
         let me = std::env::current_exe()?;
         let un = o.dir.join(UNINSTALLER);
         if me != un {
-            let _ = std::fs::copy(&me, &un);
+            let stub_len = if p.stub_len > 0 { p.stub_len } else { std::fs::metadata(&me)?.len() };
+            let mut src = std::fs::File::open(&me)?;
+            let mut dst = std::fs::File::create(&un)?;
+            let _ = std::io::copy(&mut std::io::Read::take(&mut src, stub_len), &mut dst);
         }
         // Tell the app which language to start in (it only uses this on first run).
         let data = data_dir();
@@ -186,7 +204,7 @@ fn shortcut(lnk: &Path, target: &Path) -> Result<()> {
 }
 
 fn register(dir: &Path, exe: &Path, un: &Path) -> Result<()> {
-    let size_kb = (PAYLOAD.len() / 1024).to_string();
+    let size_kb = (payload().size / 1024).to_string();
     let uninstall_cmd = format!("\"{}\" --uninstall", un.display());
     let icon = format!("{},0", exe.display());
     let dir_s = dir.display().to_string();

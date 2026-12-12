@@ -7,3 +7,4 @@ publish = false
 description = "Build helpers: cargo xtask dist-windows | bundle-macos"
 
 [dependencies]
+lzma-rust2 = { version = "0.26", default-features = false, features = ["std", "encoder", "xz", "optimization"] }
