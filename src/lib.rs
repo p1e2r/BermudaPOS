@@ -7,6 +7,7 @@ pub mod payments;
 pub mod printer;
 pub mod receipt;
 pub mod remote;
+pub mod tls;
 pub mod tunnel;
 pub mod store;
 pub mod updater;

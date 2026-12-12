@@ -1,9 +1,10 @@
 //! Cloudflare Tunnel, built into the app.
 //!
 //! Uses [libcfd](https://github.com/apersomany/libcfd) (Apache-2.0), a Rust
-//! port of the connector part of Cloudflare's `cloudflared`: QUIC to the
-//! edge with automatic fallback to HTTP/2 over TCP, registration with the
-//! owner's tunnel token, and reconnection. No `cloudflared` program is
+//! port of the connector part of Cloudflare's `cloudflared`: registration
+//! with the owner's tunnel token, reconnection, and the HTTP/2 edge
+//! transport over TCP port 7844 (libcfd's QUIC transport needs ring, which
+//! is C/assembly, so it's left out; see vendor/libcfd). No `cloudflared` program is
 //! downloaded or run.
 //!
 //! Each visitor request is forwarded to the local web dashboard server
@@ -177,6 +178,7 @@ impl Tunnel {
     /// Returns at once; progress shows in [`Tunnel::status`].
     pub fn start(&mut self, token: &str, local_port: u16) -> Result<()> {
         self.stop();
+        crate::tls::init();
         let tunnel = parse_token(token)?;
         *self.shared.lock().unwrap() = Shared { running: true, ..Default::default() };
         let (tx, mut rx) = tokio::sync::watch::channel(false);

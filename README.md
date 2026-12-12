@@ -24,7 +24,7 @@ Everything stays on the computer (items, sales, stock, settings, receipt designs
 - **Printing:** any ESC/POS thermal printer over the network (port 9100), a USB/serial port, a shared printer, or an installed OS printer (raw). The receipt prints as an image, so it looks exactly like the designer. Paper cut, cash drawer, copies and auto-print are supported.
 - **Config file:** export everything (settings, receipt design, images, items, sales, payment keys) to one `.posconfig` file, and import it on another PC. Your current data is backed up first.
 - **Web dashboard (optional):** sign in from any browser with a username and password to see the dashboard and sales, add and edit items and prices, export Excel and change settings. It's a Material 3 web app written in Rust and compiled to WebAssembly, served by the POS itself on `127.0.0.1` only.
-- **Cloudflare Tunnel, built in:** paste your tunnel token and domain in Settings and the dashboard is reachable at `https://your-domain`. The tunnel client is [libcfd](https://github.com/apersomany/libcfd) (Apache-2.0), a Rust port of `cloudflared`'s connector, built into the app, so nothing else is installed or run. Like cloudflared it uses QUIC on UDP port 7844, and switches to HTTP/2 over TCP port 7844 when UDP is blocked.
+- **Cloudflare Tunnel, built in:** paste your tunnel token and domain in Settings and the dashboard is reachable at `https://your-domain`. The tunnel client is [libcfd](https://github.com/apersomany/libcfd) (Apache-2.0), a Rust port of `cloudflared`'s connector, built into the app, so nothing else is installed or run. It connects over HTTP/2 on TCP port 7844 (libcfd's QUIC mode needs the `ring` C/assembly crypto library, so it's left out).
 - **Look:** Material 3 colour roles and shapes, Roboto, a collapsible navigation rail/drawer, and light and dark mode (sun/moon button).
 
 ## Where data lives
@@ -66,6 +66,8 @@ This produces `dist/BermudaPOS-macOS.zip`, which contains `BermudaPOS.app`.
 **CI:** `.github/workflows/build.yml` builds the Windows installer and the macOS app on every push. Each push to `main` with a new `version` in `Cargo.toml` publishes release `v<version>` with `BermudaPOS-Setup.exe`, `BermudaPOS-Portable.exe` and `BermudaPOS-macOS.zip` (what auto-update looks for). To ship an update, bump `version` in `Cargo.toml` and `installer/Cargo.toml` and push.
 
 **Tests:** `cargo test --lib` covers money, receipts and rendering, discounts, the printer transports, the payment signatures, the store, export, the config file, the web API (login, sessions, items, settings, export) and the tunnel glue (token parsing, status from libcfd's events, forwarding visitor requests to the dashboard).
+
+**No C in the app:** encryption for HTTPS and the tunnel is rustls with RustCrypto's pure-Rust algorithms (`rustls-rustcrypto`), not ring, OpenSSL or the OS's TLS. The Windows icon and version info are written by our own Rust code (`winres/`) instead of Microsoft's resource compiler. `vendor/libcfd` is libcfd 0.4.0 with only its `ring` feature removed. One build-time exception remains on Windows: GPUI compiles its app manifest with the `embed-resource` helper. On Linux, GPUI also uses the system's FreeType, Fontconfig and Wayland libraries.
 
 **Code layout:** everything is Rust. `src/` is the app, `web/` the WebAssembly dashboard, `installer/` the setup, `xtask/` the build helpers.
 

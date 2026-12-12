@@ -7,6 +7,7 @@ mod ui;
 use gpui_kit::*;
 
 fn main() {
+    kasir::tls::init();
     let dir = kasir::store::data_dir();
     // Language first, so first-run defaults (receipt labels etc.) come out in it.
     kasir::i18n::set_lang(kasir::i18n::Lang::from_code(&kasir::store::initial_language(&dir)));
