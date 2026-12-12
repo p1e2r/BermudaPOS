@@ -209,7 +209,9 @@ impl Tunnel {
 
 // ------------------------------------------------------------------ connection loop
 
-fn client_config() -> Result<quinn::ClientConfig> {
+const H2_SNI: &str = "h2.cftunnel.com";
+
+fn tls_base() -> Result<rustls::ClientConfig> {
     let mut roots = rustls::RootCertStore::empty();
     use rustls_pki_types::pem::PemObject;
     for cert in rustls_pki_types::CertificateDer::pem_slice_iter(CF_EDGE_ROOTS.as_bytes()) {
@@ -218,10 +220,15 @@ fn client_config() -> Result<quinn::ClientConfig> {
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut tls = rustls::ClientConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&rustls::version::TLS13])?
+    Ok(rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])?
         .with_root_certificates(roots)
-        .with_no_client_auth();
+        .with_no_client_auth())
+}
+
+/// QUIC (UDP 7844), the default transport.
+fn client_config() -> Result<quinn::ClientConfig> {
+    let mut tls = tls_base()?;
     tls.alpn_protocols = vec![ALPN.to_vec()];
     let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls)?;
     let mut cfg = quinn::ClientConfig::new(Arc::new(crypto));
@@ -232,8 +239,19 @@ fn client_config() -> Result<quinn::ClientConfig> {
     Ok(cfg)
 }
 
+/// TLS for the HTTP/2 fallback (TCP 7844).
+fn h2_tls() -> Result<tokio_rustls::TlsConnector> {
+    Ok(tokio_rustls::TlsConnector::from(Arc::new(tls_base()?)))
+}
+
+#[derive(Clone)]
+struct Transports {
+    quic: quinn::ClientConfig,
+    h2: tokio_rustls::TlsConnector,
+}
+
 async fn run(token: Token, port: u16, shared: Arc<Mutex<Shared>>, stop: tokio::sync::watch::Receiver<bool>) {
-    let cfg = match client_config() {
+    let tr = match client_config().and_then(|quic| Ok(Transports { quic, h2: h2_tls()? })) {
         Ok(c) => c,
         Err(e) => {
             shared.lock().unwrap().fatal = Some(format!("TLS setup failed: {e}"));
@@ -247,15 +265,17 @@ async fn run(token: Token, port: u16, shared: Arc<Mutex<Shared>>, stop: tokio::s
     };
     let mut tasks = vec![];
     for idx in 0..CONNECTIONS {
-        let (token, shared, stop, cfg) = (token.clone(), shared.clone(), stop.clone(), cfg.clone());
+        let (token, shared, stop, tr) = (token.clone(), shared.clone(), stop.clone(), tr.clone());
         tasks.push(tokio::task::spawn_local(async move {
             let mut attempts: u8 = 0;
+            // Like cloudflared: once QUIC fails, stay on HTTP/2 for this connection.
+            let mut use_h2 = false;
             let mut stop2 = stop.clone();
             loop {
                 if *stop.borrow() {
                     break;
                 }
-                let r = connection(&token, idx, port, &cfg, client_id, attempts, &shared, stop.clone()).await;
+                let r = connection(&token, idx, port, &tr, client_id, attempts, &shared, stop.clone(), &mut use_h2).await;
                 shared.lock().unwrap().conns[idx as usize] = None;
                 if *stop.borrow() {
                     break;
@@ -295,16 +315,23 @@ fn retry(e: impl std::fmt::Display) -> Failure {
     Failure::Retry(e.to_string(), None)
 }
 
+fn set_online(shared: &Arc<Mutex<Shared>>, idx: u8, location: String) {
+    let mut sh = shared.lock().unwrap();
+    sh.conns[idx as usize] = Some(location);
+    sh.last_error = None;
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn connection(
     token: &Token,
     idx: u8,
     port: u16,
-    cfg: &quinn::ClientConfig,
+    tr: &Transports,
     client_id: [u8; 16],
     attempts: u8,
     shared: &Arc<Mutex<Shared>>,
-    mut stop: tokio::sync::watch::Receiver<bool>,
+    stop: tokio::sync::watch::Receiver<bool>,
+    use_h2: &mut bool,
 ) -> std::result::Result<(), Failure> {
     // 1. Find an edge server.
     let host = format!("region{}.v2.argotunnel.com:7844", idx % 2 + 1);
@@ -312,45 +339,101 @@ async fn connection(
         .await
         .map_err(|e| retry(format!("Can't reach Cloudflare (DNS: {e}). Check the internet connection.")))?
         .filter(|a| a.is_ipv4())
+        .take(4)
         .collect();
     if addrs.is_empty() {
         return Err(retry("Can't reach Cloudflare (no edge address)"));
     }
-    let mut endpoint = quinn::Endpoint::client("0.0.0.0:0".parse().unwrap()).map_err(retry)?;
-    endpoint.set_default_client_config(cfg.clone());
 
-    // 2. QUIC handshake (try a few addresses).
-    let mut conn = None;
-    let mut last = String::new();
-    for a in addrs.iter().take(4) {
-        let Ok(connecting) = endpoint.connect(*a, EDGE_SNI) else { continue };
-        match tokio::time::timeout(Duration::from_secs(10), connecting).await {
-            Ok(Ok(c)) => {
-                conn = Some(c);
-                break;
+    // 2. QUIC first; HTTP/2 over TCP when UDP is blocked.
+    let mut quic_err = String::new();
+    if !*use_h2 {
+        match dial_quic(&addrs, &tr.quic).await {
+            Ok((endpoint, conn)) => return quic_session(endpoint, conn, token, idx, port, client_id, attempts, shared, stop).await,
+            Err(e) => {
+                quic_err = e;
+                *use_h2 = true;
             }
+        }
+    }
+    let tls = match dial_h2(&addrs, &tr.h2).await {
+        Ok(t) => t,
+        Err(e) => {
+            // Try QUIC again next time: the network may have come back.
+            *use_h2 = false;
+            let detail = if quic_err.is_empty() { e } else { format!("UDP: {quic_err}; TCP: {e}") };
+            return Err(retry(format!("Can't connect to Cloudflare on port 7844 ({detail}). A firewall may be blocking it.")));
+        }
+    };
+    h2_session(tls, token, idx, port, client_id, attempts, shared, stop).await
+}
+
+async fn dial_quic(addrs: &[SocketAddr], cfg: &quinn::ClientConfig) -> std::result::Result<(quinn::Endpoint, quinn::Connection), String> {
+    let mut endpoint = quinn::Endpoint::client("0.0.0.0:0".parse().unwrap()).map_err(|e| e.to_string())?;
+    endpoint.set_default_client_config(cfg.clone());
+    let mut last = String::from("no address");
+    for a in addrs {
+        let Ok(connecting) = endpoint.connect(*a, EDGE_SNI) else { continue };
+        match tokio::time::timeout(Duration::from_secs(8), connecting).await {
+            Ok(Ok(c)) => return Ok((endpoint, c)),
             Ok(Err(e)) => last = e.to_string(),
             Err(_) => last = "timed out".into(),
         }
     }
-    let conn = conn.ok_or_else(|| retry(format!("Can't connect to Cloudflare on UDP port 7844 ({last}). A firewall may be blocking it.")))?;
+    Err(last)
+}
 
-    // 3. Control stream: register this connection.
-    let (send, recv) = conn.open_bi().await.map_err(retry)?;
-    let network = twoparty::VatNetwork::new(recv.compat(), send.compat_write(), rpc_twoparty_capnp::Side::Client, Default::default());
+type TlsStream = tokio_rustls::client::TlsStream<tokio::net::TcpStream>;
+
+async fn dial_h2(addrs: &[SocketAddr], tls: &tokio_rustls::TlsConnector) -> std::result::Result<TlsStream, String> {
+    let name = rustls_pki_types::ServerName::try_from(H2_SNI).map_err(|e| e.to_string())?;
+    let mut last = String::from("no address");
+    for a in addrs {
+        let attempt = async {
+            let tcp = tokio::net::TcpStream::connect(a).await.map_err(|e| e.to_string())?;
+            let _ = tcp.set_nodelay(true);
+            tls.connect(name.clone(), tcp).await.map_err(|e| e.to_string())
+        };
+        match tokio::time::timeout(Duration::from_secs(10), attempt).await {
+            Ok(Ok(s)) => return Ok(s),
+            Ok(Err(e)) => last = e,
+            Err(_) => last = "timed out".into(),
+        }
+    }
+    Err(last)
+}
+
+/// Control-stream RPC: our side of the two-party connection.
+fn rpc_client<R, W>(r: R, w: W) -> (rpc::registration_server::Client, tokio::task::JoinHandle<std::result::Result<(), capnp::Error>>)
+where
+    R: futures::AsyncRead + Unpin + 'static,
+    W: futures::AsyncWrite + Unpin + 'static,
+{
+    let network = twoparty::VatNetwork::new(r, w, rpc_twoparty_capnp::Side::Client, Default::default());
     let ours: rpc::cloudflared_server::Client = capnp_rpc::new_client(Cloudflared);
     let mut system = RpcSystem::new(Box::new(network), Some(ours.client));
     let server: rpc::registration_server::Client = system.bootstrap(rpc_twoparty_capnp::Side::Server);
-    let system = tokio::task::spawn_local(system);
+    (server, tokio::task::spawn_local(system))
+}
 
+#[allow(clippy::too_many_arguments)]
+async fn quic_session(
+    endpoint: quinn::Endpoint,
+    conn: quinn::Connection,
+    token: &Token,
+    idx: u8,
+    port: u16,
+    client_id: [u8; 16],
+    attempts: u8,
+    shared: &Arc<Mutex<Shared>>,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) -> std::result::Result<(), Failure> {
+    // The first stream we open is the control stream.
+    let (send, recv) = conn.open_bi().await.map_err(retry)?;
+    let (server, system) = rpc_client(recv.compat(), send.compat_write());
     let location = register(&server, token, idx, client_id, attempts).await?;
-    {
-        let mut sh = shared.lock().unwrap();
-        sh.conns[idx as usize] = Some(location);
-        sh.last_error = None;
-    }
+    set_online(shared, idx, location);
 
-    // 4. Serve visitor requests until the connection drops or we're stopped.
     let outcome = loop {
         tokio::select! {
             s = conn.accept_bi() => match s {
@@ -372,6 +455,268 @@ async fn connection(
     conn.close(0u32.into(), b"bye");
     let _ = tokio::time::timeout(Duration::from_secs(1), endpoint.wait_idle()).await;
     outcome
+}
+
+// ------------------------------------------------------------------ HTTP/2 fallback
+//
+// Over TCP the roles flip: after TLS, the edge is the HTTP/2 client and we
+// are the server. Every edge request is one visitor request, except the one
+// marked `Cf-Cloudflared-Proxy-Connection-Upgrade: control-stream`, whose
+// request/response bodies carry the registration RPC.
+
+const UPGRADE_HEADER: &str = "cf-cloudflared-proxy-connection-upgrade";
+
+#[allow(clippy::too_many_arguments)]
+async fn h2_session<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    tls: T,
+    token: &Token,
+    idx: u8,
+    port: u16,
+    client_id: [u8; 16],
+    attempts: u8,
+    shared: &Arc<Mutex<Shared>>,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) -> std::result::Result<(), Failure> {
+    let mut conn = h2::server::Builder::new()
+        .max_concurrent_streams(250)
+        .handshake::<_, bytes::Bytes>(tls)
+        .await
+        .map_err(|e| retry(format!("Cloudflare HTTP/2 handshake failed: {e}")))?;
+
+    let mut control: Option<(rpc::registration_server::Client, tokio::task::JoinHandle<std::result::Result<(), capnp::Error>>)> = None;
+    let (reg_tx, mut reg_rx) = tokio::sync::mpsc::unbounded_channel::<std::result::Result<String, Failure>>();
+    let deadline = tokio::time::sleep(Duration::from_secs(30));
+    tokio::pin!(deadline);
+    let mut registered = false;
+
+    let outcome = loop {
+        tokio::select! {
+            next = conn.accept() => match next {
+                Some(Ok((req, respond))) => {
+                    let kind = req.headers().get(UPGRADE_HEADER).and_then(|v| v.to_str().ok()).unwrap_or("").to_ascii_lowercase();
+                    if kind == "control-stream" && control.is_none() {
+                        match open_h2_control(req, respond) {
+                            Ok((r, w)) => {
+                                let (server, system) = rpc_client(r, w);
+                                let (server2, token, tx) = (server.clone(), token.clone(), reg_tx.clone());
+                                tokio::task::spawn_local(async move {
+                                    let _ = tx.send(register(&server2, &token, idx, client_id, attempts).await);
+                                });
+                                control = Some((server, system));
+                            }
+                            Err(e) => break Err(retry(e)),
+                        }
+                    } else {
+                        tokio::task::spawn_local(async move {
+                            let _ = serve_h2_request(req, respond, port, &kind).await;
+                        });
+                    }
+                }
+                Some(Err(e)) => break Err(retry(format!("Lost connection to Cloudflare: {e}"))),
+                None => break Err(retry("Cloudflare closed the connection")),
+            },
+            Some(res) = reg_rx.recv() => match res {
+                Ok(location) => {
+                    registered = true;
+                    set_online(shared, idx, location);
+                }
+                Err(f) => break Err(f),
+            },
+            _ = &mut deadline, if !registered => break Err(retry("Cloudflare didn't open the control stream")),
+            _ = stop.changed() => {
+                if let Some((server, _)) = &control {
+                    // Keep the HTTP/2 connection moving while the unregister RPC runs.
+                    let unregister = tokio::time::timeout(Duration::from_secs(2), server.unregister_connection_request().send().promise);
+                    let drive = async { while let Some(Ok(_)) = conn.accept().await {} };
+                    tokio::select! { _ = unregister => {}, _ = drive => {} }
+                }
+                break Ok(());
+            }
+        }
+    };
+    if let Some((server, system)) = control {
+        drop(server);
+        system.abort();
+    }
+    conn.graceful_shutdown();
+    let _ = tokio::time::timeout(Duration::from_secs(1), async { while let Some(Ok(_)) = conn.accept().await {} }).await;
+    outcome
+}
+
+fn open_h2_control(
+    req: http::Request<h2::RecvStream>,
+    mut respond: h2::server::SendResponse<bytes::Bytes>,
+) -> std::result::Result<(H2Read, H2Write), String> {
+    let send = respond.send_response(http::Response::builder().status(200).body(()).unwrap(), false).map_err(|e| e.to_string())?;
+    Ok((H2Read { recv: req.into_body(), buf: bytes::Bytes::new() }, H2Write { send }))
+}
+
+/// HTTP/2 request body as a byte stream.
+struct H2Read {
+    recv: h2::RecvStream,
+    buf: bytes::Bytes,
+}
+
+impl futures::AsyncRead for H2Read {
+    fn poll_read(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, out: &mut [u8]) -> std::task::Poll<std::io::Result<usize>> {
+        use bytes::Buf;
+        use std::task::Poll;
+        let this = self.get_mut();
+        loop {
+            if !this.buf.is_empty() {
+                let n = this.buf.len().min(out.len());
+                out[..n].copy_from_slice(&this.buf[..n]);
+                this.buf.advance(n);
+                return Poll::Ready(Ok(n));
+            }
+            match this.recv.poll_data(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Some(Ok(b))) => {
+                    let _ = this.recv.flow_control().release_capacity(b.len());
+                    this.buf = b;
+                }
+                Poll::Ready(Some(Err(e))) => return Poll::Ready(Err(std::io::Error::other(e))),
+                Poll::Ready(None) => return Poll::Ready(Ok(0)),
+            }
+        }
+    }
+}
+
+/// HTTP/2 response body as a byte sink.
+struct H2Write {
+    send: h2::SendStream<bytes::Bytes>,
+}
+
+impl futures::AsyncWrite for H2Write {
+    fn poll_write(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, data: &[u8]) -> std::task::Poll<std::io::Result<usize>> {
+        use std::task::Poll;
+        let this = self.get_mut();
+        if data.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        this.send.reserve_capacity(data.len());
+        loop {
+            match this.send.poll_capacity(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Some(Ok(0))) => continue,
+                Poll::Ready(Some(Ok(n))) => {
+                    let n = n.min(data.len());
+                    return Poll::Ready(
+                        this.send
+                            .send_data(bytes::Bytes::copy_from_slice(&data[..n]), false)
+                            .map(|_| n)
+                            .map_err(std::io::Error::other),
+                    );
+                }
+                Poll::Ready(Some(Err(e))) => return Poll::Ready(Err(std::io::Error::other(e))),
+                Poll::Ready(None) => return Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into())),
+            }
+        }
+    }
+    fn poll_flush(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+    fn poll_close(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        let _ = self.get_mut().send.send_data(bytes::Bytes::new(), true);
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+/// cloudflared's header serialization: `b64(name):b64(value)` joined by `;`
+/// (standard alphabet, no padding).
+fn serialize_headers(headers: &[(String, String)]) -> String {
+    let b64 = base64::engine::general_purpose::STANDARD_NO_PAD;
+    headers.iter().map(|(k, v)| format!("{}:{}", b64.encode(k), b64.encode(v))).collect::<Vec<_>>().join(";")
+}
+
+fn is_control_header(name: &str) -> bool {
+    name.starts_with(':') || name.starts_with("cf-int-") || name.starts_with("cf-cloudflared-") || name.starts_with("cf-proxy-")
+}
+
+async fn read_h2_body(body: &mut h2::RecvStream) -> Result<Vec<u8>> {
+    let mut out = vec![];
+    while let Some(chunk) = body.data().await {
+        let chunk = chunk?;
+        let _ = body.flow_control().release_capacity(chunk.len());
+        out.extend_from_slice(&chunk);
+        if out.len() > MAX_BODY {
+            bail!("request too large");
+        }
+    }
+    Ok(out)
+}
+
+async fn send_h2(respond: &mut h2::server::SendResponse<bytes::Bytes>, resp: http::Response<()>, body: Vec<u8>) -> Result<()> {
+    let empty = body.is_empty();
+    let mut stream = respond.send_response(resp, empty)?;
+    if !empty {
+        stream.reserve_capacity(body.len());
+        let mut rest = bytes::Bytes::from(body);
+        while !rest.is_empty() {
+            let n = match std::future::poll_fn(|cx| stream.poll_capacity(cx)).await {
+                Some(Ok(n)) => n,
+                Some(Err(e)) => return Err(e.into()),
+                None => bail!("stream closed"),
+            };
+            if n == 0 {
+                continue;
+            }
+            let chunk = rest.split_to(n.min(rest.len()));
+            stream.send_data(chunk, rest.is_empty())?;
+        }
+    }
+    Ok(())
+}
+
+fn h2_error(source: &str) -> http::Response<()> {
+    http::Response::builder()
+        .status(502)
+        .header("cf-cloudflared-response-meta", format!(r#"{{"src":"{source}"}}"#))
+        .body(())
+        .unwrap()
+}
+
+async fn serve_h2_request(req: http::Request<h2::RecvStream>, mut respond: h2::server::SendResponse<bytes::Bytes>, port: u16, kind: &str) -> Result<()> {
+    let (parts, mut body) = req.into_parts();
+    if kind == "update-configuration" {
+        // Remote ingress rules don't matter here; acknowledge the version.
+        let raw = read_h2_body(&mut body).await?;
+        let version = serde_json::from_slice::<serde_json::Value>(&raw).ok().and_then(|v| v["version"].as_i64()).unwrap_or(0);
+        let reply = serde_json::json!({ "lastAppliedVersion": version, "err": null }).to_string().into_bytes();
+        return send_h2(&mut respond, http::Response::builder().status(200).body(()).unwrap(), reply).await;
+    }
+    if kind == "websocket" || parts.headers.contains_key("cf-cloudflared-proxy-src") {
+        return send_h2(&mut respond, h2_error("cloudflared"), vec![]).await;
+    }
+
+    // An ordinary visitor request: hand it to the local dashboard.
+    let mut meta = vec![
+        ("HttpMethod".to_string(), parts.method.to_string()),
+        ("HttpHost".to_string(), parts.uri.authority().map(|a| a.to_string()).unwrap_or_default()),
+    ];
+    for (k, v) in parts.headers.iter() {
+        if is_control_header(k.as_str()) {
+            continue;
+        }
+        if let Ok(v) = v.to_str() {
+            meta.push((format!("HttpHeader:{}", k.as_str()), v.to_string()));
+        }
+    }
+    let creq = ConnectRequest { dest: parts.uri.to_string(), kind: Kind::Http, meta };
+    let body = read_h2_body(&mut body).await?;
+    match forward(port, &creq, body).await {
+        Ok(local) => {
+            let user: Vec<(String, String)> = local.headers.iter().filter(|(k, _)| !is_control_header(&k.to_ascii_lowercase())).cloned().collect();
+            let status = if local.status == 101 { 200 } else { local.status };
+            let b = http::Response::builder()
+                .status(status)
+                .header("cf-cloudflared-response-headers", serialize_headers(&user))
+                .header("cf-cloudflared-response-meta", r#"{"src":"origin"}"#)
+                .header("content-length", local.body.len());
+            send_h2(&mut respond, b.body(())?, local.body).await
+        }
+        Err(_) => send_h2(&mut respond, h2_error("cloudflared"), vec![]).await,
+    }
 }
 
 async fn register(
@@ -734,39 +1079,40 @@ mod tests {
         assert_eq!((r.status, r.body.as_slice()), (404, &b"abc"[..]));
     }
 
+    struct FakeEdge {
+        reject: bool,
+    }
+    impl rpc::registration_server::Server for FakeEdge {
+        fn register_connection(
+            self: capnp::capability::Rc<Self>,
+            params: rpc::registration_server::RegisterConnectionParams,
+            mut results: rpc::registration_server::RegisterConnectionResults,
+        ) -> impl std::future::Future<Output = std::result::Result<(), capnp::Error>> + 'static {
+            let r = (|| -> std::result::Result<(), capnp::Error> {
+                let p = params.get()?;
+                assert_eq!(p.get_auth()?.get_account_tag()?.to_str()?, "0123456789abcdef0123456789abcdef");
+                assert_eq!(p.get_auth()?.get_tunnel_secret()?, b"secret-secret-secret-secret-secret");
+                assert_eq!(p.get_tunnel_id()?.len(), 16);
+                assert_eq!(p.get_conn_index(), 1);
+                assert!(p.get_options()?.get_client()?.get_version()?.to_str()?.starts_with("BermudaPOS/"));
+                let res = results.get().init_result().init_result();
+                if self.reject {
+                    let mut e = res.init_error();
+                    e.set_cause("Unauthorized: invalid tunnel secret");
+                    e.set_should_retry(false);
+                } else {
+                    res.init_connection_details().set_location_name("cgk01");
+                }
+                Ok(())
+            })();
+            std::future::ready(r)
+        }
+    }
+
     /// Our registerConnection call, over a real two-party RPC connection
     /// (in-memory pipe) to a fake edge that checks what we sent.
     #[test]
     fn registration_rpc() {
-        struct FakeEdge {
-            reject: bool,
-        }
-        impl rpc::registration_server::Server for FakeEdge {
-            fn register_connection(
-                self: capnp::capability::Rc<Self>,
-                params: rpc::registration_server::RegisterConnectionParams,
-                mut results: rpc::registration_server::RegisterConnectionResults,
-            ) -> impl std::future::Future<Output = std::result::Result<(), capnp::Error>> + 'static {
-                let r = (|| -> std::result::Result<(), capnp::Error> {
-                    let p = params.get()?;
-                    assert_eq!(p.get_auth()?.get_account_tag()?.to_str()?, "0123456789abcdef0123456789abcdef");
-                    assert_eq!(p.get_auth()?.get_tunnel_secret()?, b"secret-secret-secret-secret-secret");
-                    assert_eq!(p.get_tunnel_id()?.len(), 16);
-                    assert_eq!(p.get_conn_index(), 1);
-                    assert!(p.get_options()?.get_client()?.get_version()?.to_str()?.starts_with("BermudaPOS/"));
-                    let res = results.get().init_result().init_result();
-                    if self.reject {
-                        let mut e = res.init_error();
-                        e.set_cause("Unauthorized: invalid tunnel secret");
-                        e.set_should_retry(false);
-                    } else {
-                        res.init_connection_details().set_location_name("cgk01");
-                    }
-                    Ok(())
-                })();
-                std::future::ready(r)
-            }
-        }
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let local = tokio::task::LocalSet::new();
         for reject in [false, true] {
@@ -790,6 +1136,91 @@ mod tests {
                 }
             });
         }
+    }
+
+    /// The HTTP/2 fallback end to end: a fake edge (HTTP/2 client) opens the
+    /// control stream, we register over it, then it sends a visitor request
+    /// that we forward to a local HTTP server.
+    #[test]
+    fn h2_fallback_session() {
+        let srv = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let port = srv.server_addr().to_ip().unwrap().port();
+        std::thread::spawn(move || {
+            let rq = srv.recv().unwrap();
+            let reply = format!("{} {}", rq.method(), rq.url());
+            let resp = tiny_http::Response::from_string(reply).with_header(tiny_http::Header::from_bytes("Set-Cookie", "s=1; HttpOnly").unwrap());
+            rq.respond(resp).unwrap();
+        });
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async move {
+            let (ours, edge) = tokio::io::duplex(1 << 20);
+            let shared = Arc::new(Mutex::new(Shared { running: true, conns: vec![None; 2], ..Default::default() }));
+            let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+            let tok = parse_token(&sample_token()).unwrap();
+            let sh2 = shared.clone();
+            let session = tokio::task::spawn_local(async move { h2_session(ours, &tok, 1, port, [1; 16], 0, &sh2, stop_rx).await.is_ok() });
+
+            // Edge side.
+            let (mut client, conn) = h2::client::handshake(edge).await.unwrap();
+            tokio::task::spawn_local(async move {
+                let _ = conn.await;
+            });
+            let req = http::Request::builder().method("GET").uri("https://edge/").header(UPGRADE_HEADER, "control-stream").body(()).unwrap();
+            let (resp, send) = client.send_request(req, false).unwrap();
+            let resp = resp.await.unwrap();
+            assert_eq!(resp.status(), 200);
+            let r = H2Read { recv: resp.into_body(), buf: bytes::Bytes::new() };
+            let w = H2Write { send };
+            let edge_srv: rpc::registration_server::Client = capnp_rpc::new_client(FakeEdge { reject: false });
+            let net = twoparty::VatNetwork::new(r, w, rpc_twoparty_capnp::Side::Server, Default::default());
+            tokio::task::spawn_local(RpcSystem::new(Box::new(net), Some(edge_srv.client)));
+            for _ in 0..100 {
+                if shared.lock().unwrap().conns[1].is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert_eq!(shared.lock().unwrap().status(), Status::Online(vec!["cgk01".into()]));
+
+            // A visitor request.
+            let req = http::Request::builder().method("GET").uri("https://pos.example.com/api/me?x=1").header("cookie", "a=b").body(()).unwrap();
+            let (resp, _) = client.send_request(req, true).unwrap();
+            let resp = resp.await.unwrap();
+            assert_eq!(resp.status(), 200);
+            assert_eq!(resp.headers()["cf-cloudflared-response-meta"], r#"{"src":"origin"}"#);
+            let ser = resp.headers()["cf-cloudflared-response-headers"].to_str().unwrap().to_string();
+            let b64 = base64::engine::general_purpose::STANDARD_NO_PAD;
+            let pairs: Vec<(String, String)> = ser
+                .split(';')
+                .map(|p| {
+                    let (k, v) = p.split_once(':').unwrap();
+                    (String::from_utf8(b64.decode(k).unwrap()).unwrap(), String::from_utf8(b64.decode(v).unwrap()).unwrap())
+                })
+                .collect();
+            assert!(pairs.iter().any(|(k, v)| k == "Set-Cookie" && v == "s=1; HttpOnly"));
+            let mut body = resp.into_body();
+            let mut got = vec![];
+            while let Some(c) = body.data().await {
+                got.extend_from_slice(&c.unwrap());
+            }
+            assert_eq!(String::from_utf8(got).unwrap(), "GET /api/me?x=1");
+
+            // Config push from the edge is acknowledged.
+            let req = http::Request::builder().method("PUT").uri("https://edge/config").header(UPGRADE_HEADER, "update-configuration").body(()).unwrap();
+            let (resp, mut send) = client.send_request(req, false).unwrap();
+            send.send_data(bytes::Bytes::from_static(br#"{"version":7,"config":{}}"#), true).unwrap();
+            let resp = resp.await.unwrap();
+            let mut body = resp.into_body();
+            let mut got = vec![];
+            while let Some(c) = body.data().await {
+                got.extend_from_slice(&c.unwrap());
+            }
+            assert!(String::from_utf8(got).unwrap().contains(r#""lastAppliedVersion":7"#));
+
+            stop_tx.send(true).unwrap();
+            assert!(session.await.unwrap());
+        });
     }
 
     /// A full data stream round trip through the real framing, against a live

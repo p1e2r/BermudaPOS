@@ -4026,13 +4026,14 @@ dependencies = [
 
 [[package]]
 name = "kasir"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "ab_glyph",
  "anyhow",
  "async-channel",
  "barcoders",
  "base64 0.23.1",
+ "bytes",
  "capnp",
  "capnp-futures",
  "capnp-rpc",
@@ -4041,7 +4042,9 @@ dependencies = [
  "futures",
  "getrandom 0.4.4",
  "gpui-kit",
+ "h2",
  "hmac 0.13.0",
+ "http",
  "httparse",
  "image",
  "jiff 1.1.1",
@@ -4056,6 +4059,7 @@ dependencies = [
  "sha2 0.11.3",
  "tiny_http",
  "tokio",
+ "tokio-rustls",
  "tokio-util",
  "ureq",
  "webpki-roots",
@@ -5593,7 +5597,7 @@ dependencies = [
 
 [[package]]
 name = "pos-setup"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "dirs 7.0.0",
