@@ -85,6 +85,9 @@ pub fn long_date(d: chrono::DateTime<chrono::Local>) -> String {
 
 fn indonesian(en: &str) -> Option<&'static str> {
     Some(match en {
+        "This screen is being viewed from the web dashboard" => "Layar ini sedang dilihat dari dasbor web",
+        "Allow remote screen (see and control this computer)" => "Izinkan layar jarak jauh (lihat dan kendalikan komputer ini)",
+        "Anyone signed in to the web dashboard can then use this computer. A red notice shows here while they do. Can only be switched on here, not from the web." => "Siapa pun yang masuk ke dasbor web dapat memakai komputer ini. Pemberitahuan merah muncul di sini selama dipakai. Hanya bisa dinyalakan di sini, tidak dari web.",
         "New password (min. 8 characters)" => "Kata sandi baru (min. 8 karakter)",
         "The dashboard password needs at least 8 characters." => "Kata sandi dasbor minimal 8 karakter.",
         "Set a dashboard password first." => "Atur kata sandi dasbor terlebih dahulu.",

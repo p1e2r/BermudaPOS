@@ -158,12 +158,21 @@ pub struct ApiRequest {
     pub method: String,
     pub path: String,
     pub query: HashMap<String, String>,
-    pub body: String,
+    pub body: Vec<u8>,
     pub session: Option<String>,
     pub https: bool,
 }
 
-#[derive(Clone, Debug)]
+impl ApiRequest {
+    fn json<T: serde::de::DeserializeOwned>(&self) -> Option<T> {
+        serde_json::from_slice(&self.body).ok()
+    }
+}
+
+/// Work that mustn't run on the UI thread (printing, screen capture): the
+/// POS runs it on a worker thread and replies with its result.
+pub type Later = Box<dyn FnOnce() -> ApiResponse + Send>;
+
 pub struct ApiResponse {
     pub status: u16,
     pub content_type: String,
@@ -171,11 +180,24 @@ pub struct ApiResponse {
     pub headers: Vec<(String, String)>,
     /// The store changed: the POS window should refresh.
     pub changed: bool,
+    pub later: Option<Later>,
 }
 
 impl ApiResponse {
     fn json(status: u16, v: Value) -> Self {
-        Self { status, content_type: "application/json".into(), body: v.to_string().into_bytes(), headers: vec![], changed: false }
+        Self { status, content_type: "application/json".into(), body: v.to_string().into_bytes(), headers: vec![], changed: false, later: None }
+    }
+    fn bytes(content_type: &str, body: Vec<u8>) -> Self {
+        Self { status: 200, content_type: content_type.into(), body, headers: vec![], changed: false, later: None }
+    }
+    fn later(f: impl FnOnce() -> ApiResponse + Send + 'static) -> Self {
+        let mut r = Self::json(202, json!({}));
+        r.later = Some(Box::new(f));
+        r
+    }
+    fn download(mut self, name: &str) -> Self {
+        self.headers.push(("Content-Disposition".into(), format!("attachment; filename=\"{name}\"")));
+        self
     }
     fn ok(v: Value) -> Self {
         Self::json(200, v)
@@ -210,93 +232,164 @@ pub struct ItemDto {
     pub low_stock: i64,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
-#[serde(default)]
-pub struct SettingsDto {
-    pub language: String,
-    pub store_name: String,
-    pub address: String,
-    pub phone: String,
-    pub footer: String,
-    pub currency_symbol: String,
-    pub decimals: u8,
-    pub dot_thousands: bool,
-    pub tax_percent: f64,
-    pub tax_inclusive: bool,
-    pub tax_label: String,
-    pub discount_presets: Vec<f32>,
-    pub max_discount: f32,
-    pub cash_enabled: bool,
-    pub gateway: String,
-    pub production: bool,
-    pub receipt_prefix: String,
-    pub block_out_of_stock: bool,
-}
-
 fn currency_json(c: &Currency) -> Value {
     json!({ "symbol": c.symbol, "decimals": c.decimals, "dot_thousands": c.separators == SeparatorStyle::DotThousands })
 }
 
-fn gateway_code(g: QrisGateway) -> &'static str {
-    match g {
-        QrisGateway::None => "none",
-        QrisGateway::Doku => "doku",
-        QrisGateway::Midtrans => "midtrans",
-        QrisGateway::Netzme => "netzme",
+// ------------------------------------------------------------------ full settings ("config")
+//
+// The web edits the same `Settings` the POS saves, as JSON. Secrets go one
+// way: the web can set them but never reads them back (it sees only whether
+// each one is set). Things that could lock the owner out of the web
+// dashboard (turning it off, its port, the password hash, remote screen)
+// are only changed in the POS itself.
+
+/// JSON pointers of secret settings.
+pub const SECRETS: &[&str] = &[
+    "/payments/doku/client_secret",
+    "/payments/doku/private_key_pem",
+    "/payments/netzme/client_secret",
+    "/payments/netzme/private_key_pem",
+    "/payments/midtrans/server_key",
+    "/remote/tunnel_token",
+];
+
+/// Settings as the web sees them.
+pub fn config_json(s: &Settings) -> Value {
+    let mut v = serde_json::to_value(s).unwrap_or_default();
+    let mut set = serde_json::Map::new();
+    for ptr in SECRETS {
+        if let Some(x) = v.pointer_mut(ptr) {
+            set.insert(ptr.to_string(), json!(x.as_str().is_some_and(|t| !t.is_empty())));
+            *x = json!("");
+        }
+    }
+    if let Some(x) = v.pointer_mut("/remote/password_hash") {
+        *x = json!("");
+    }
+    v["_secrets"] = Value::Object(set);
+    v
+}
+
+/// Apply settings sent by the web on top of the current ones.
+pub fn apply_config(current: &Settings, mut v: Value) -> Result<Settings, String> {
+    if let Some(o) = v.as_object_mut() {
+        o.remove("_secrets");
+    }
+    let cur = serde_json::to_value(current).unwrap_or_default();
+    // Empty secret = keep the current one.
+    for ptr in SECRETS {
+        let keep = v.pointer(ptr).and_then(|x| x.as_str()).is_none_or(|t| t.trim().is_empty());
+        if keep {
+            if let (Some(old), Some(slot)) = (cur.pointer(ptr).cloned(), v.pointer_mut(ptr)) {
+                *slot = old;
+            }
+        }
+    }
+    let mut s: Settings = serde_json::from_value(v).map_err(|e| format!("bad_settings: {e}"))?;
+    // POS-only.
+    s.remote.enabled = current.remote.enabled;
+    s.remote.port = current.remote.port;
+    s.remote.password_hash = current.remote.password_hash.clone();
+    s.remote.screen_enabled = current.remote.screen_enabled;
+    s.remote.username = current.remote.username.clone();
+    s.remote.tunnel_token = crate::tunnel::clean_token(&s.remote.tunnel_token);
+    if !s.remote.tunnel_token.is_empty() && !crate::tunnel::token_looks_valid(&s.remote.tunnel_token) {
+        return Err("bad_tunnel_token".into());
+    }
+    // Sanity.
+    if s.language != "en" {
+        s.language = "id".into();
+    }
+    if s.currency.decimals != 2 {
+        s.currency.decimals = 0;
+    }
+    s.tax.percent = s.tax.percent.clamp(0.0, 100.0);
+    s.discounts.max_pct = s.discounts.max_pct.clamp(0.0, 100.0);
+    s.discounts.presets.retain(|p| *p > 0.0 && *p <= 100.0);
+    s.discounts.presets.truncate(8);
+    s.payments.expiry_minutes = s.payments.expiry_minutes.clamp(1, 120);
+    s.printer.copies = s.printer.copies.clamp(1, 5);
+    s.printer.feed_lines = s.printer.feed_lines.min(20);
+    let width = s.receipt.design.width_mm();
+    for e in &mut s.receipt.design.elements {
+        e.w = e.w.clamp(1.0, width);
+        e.h = e.h.clamp(1.0, 400.0);
+        e.x = e.x.clamp(0.0, width - e.w);
+        e.y = e.y.clamp(0.0, 2000.0);
+        e.font_size = e.font_size.clamp(4.0, 72.0);
+        e.thickness = e.thickness.clamp(0.1, 5.0);
+    }
+    s.receipt.design.bottom_margin = s.receipt.design.bottom_margin.clamp(0.0, 50.0);
+    Ok(s)
+}
+
+fn images_dir(store: &Store) -> std::path::PathBuf {
+    store.dir.join("images")
+}
+
+/// Only plain file names inside the images folder.
+fn safe_image_name(name: &str) -> Option<&str> {
+    let ok = !name.is_empty() && name.len() < 120 && !name.starts_with('.') && name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
+    ok.then_some(name)
+}
+
+fn image_type(name: &str) -> &'static str {
+    match name.rsplit('.').next().unwrap_or("").to_ascii_lowercase().as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "bmp" => "image/bmp",
+        "webp" => "image/webp",
+        _ => "application/octet-stream",
     }
 }
 
-fn settings_dto(s: &Settings) -> SettingsDto {
-    SettingsDto {
-        language: s.language.clone(),
-        store_name: s.store.name.clone(),
-        address: s.store.address.clone(),
-        phone: s.store.phone.clone(),
-        footer: s.store.footer.clone(),
-        currency_symbol: s.currency.symbol.clone(),
-        decimals: s.currency.decimals,
-        dot_thousands: s.currency.separators == SeparatorStyle::DotThousands,
-        tax_percent: s.tax.percent,
-        tax_inclusive: s.tax.inclusive,
-        tax_label: s.tax.label.clone(),
-        discount_presets: s.discounts.presets.clone(),
-        max_discount: s.discounts.max_pct,
-        cash_enabled: s.payments.cash_enabled,
-        gateway: gateway_code(s.payments.gateway).into(),
-        production: s.payments.production,
-        receipt_prefix: s.receipt.receipt_prefix.clone(),
-        block_out_of_stock: s.inventory.block_out_of_stock,
+fn list_images(store: &Store) -> Value {
+    let mut v: Vec<(String, u64)> = std::fs::read_dir(images_dir(store))
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| e.path().is_file())
+                .map(|e| (e.file_name().to_string_lossy().to_string(), e.metadata().map(|m| m.len()).unwrap_or(0)))
+                .filter(|(n, _)| safe_image_name(n).is_some())
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort();
+    json!(v.into_iter().map(|(name, size)| json!({"name": name, "size": size})).collect::<Vec<_>>())
+}
+
+fn move_json(m: &StockMove) -> Value {
+    json!({
+        "time": chrono::DateTime::parse_from_rfc3339(&m.timestamp).map(|t| t.with_timezone(&chrono::Local).format("%d/%m/%Y %H:%M").to_string()).unwrap_or_default(),
+        "item_id": m.item_id,
+        "item": m.item_name,
+        "delta": m.delta,
+        "after": m.stock_after,
+        "reason": m.reason.label(),
+        "note": m.note,
+    })
+}
+
+fn kind_from(s: &str) -> Option<ElKind> {
+    serde_json::from_value(json!(s)).ok()
+}
+
+fn template_from(s: &str) -> Template {
+    match s {
+        "classic" => Template::Classic,
+        "minimal" => Template::Minimal,
+        _ => Template::Default,
     }
 }
 
-fn apply_settings(s: &mut Settings, d: &SettingsDto) {
-    if d.language == "en" || d.language == "id" {
-        s.language = d.language.clone();
-    }
-    s.store.name = d.store_name.trim().to_string();
-    s.store.address = d.address.trim().to_string();
-    s.store.phone = d.phone.trim().to_string();
-    s.store.footer = d.footer.trim().to_string();
-    s.currency.symbol = d.currency_symbol.trim().to_string();
-    s.currency.decimals = if d.decimals == 2 { 2 } else { 0 };
-    s.currency.separators = if d.dot_thousands { SeparatorStyle::DotThousands } else { SeparatorStyle::CommaThousands };
-    s.tax.percent = d.tax_percent.clamp(0.0, 100.0);
-    s.tax.inclusive = d.tax_inclusive;
-    s.tax.label = d.tax_label.trim().to_string();
-    s.discounts.presets = d.discount_presets.iter().copied().filter(|v| *v > 0.0 && *v <= 100.0).take(8).collect();
-    s.discounts.max_pct = d.max_discount.clamp(0.0, 100.0);
-    s.payments.cash_enabled = d.cash_enabled;
-    s.payments.gateway = match d.gateway.as_str() {
-        "doku" => QrisGateway::Doku,
-        "midtrans" => QrisGateway::Midtrans,
-        "netzme" => QrisGateway::Netzme,
-        _ => QrisGateway::None,
-    };
-    s.payments.production = d.production;
-    s.receipt.receipt_prefix = d.receipt_prefix.trim().to_string();
-    s.inventory.block_out_of_stock = d.block_out_of_stock;
+fn paper_from(s: &str) -> PaperWidth {
+    if s == "Mm80" { PaperWidth::Mm80 } else { PaperWidth::Mm58 }
 }
 
+fn png_response(r: &crate::receipt::Rendered) -> ApiResponse {
+    ApiResponse::bytes("image/png", r.to_png())
+}
 fn item_dto(i: &Item) -> ItemDto {
     ItemDto {
         id: i.id,
@@ -443,7 +536,7 @@ pub fn handle(store: &mut Store, sessions: &mut Sessions, req: &ApiRequest) -> A
             username: String,
             password: String,
         }
-        let Ok(l) = serde_json::from_str::<Login>(&req.body) else { return ApiResponse::err(400, "bad_request") };
+        let Some(l) = req.json::<Login>() else { return ApiResponse::err(400, "bad_request") };
         let ok = !rs.password_hash.is_empty() && l.username.trim() == rs.username.trim() && verify_password(&l.password, &rs.password_hash);
         if !ok {
             sessions.failures.push(Instant::now());
@@ -476,11 +569,13 @@ pub fn handle(store: &mut Store, sessions: &mut Sessions, req: &ApiRequest) -> A
             "language": store.settings.language,
             "store_name": store.settings.store.name,
             "currency": currency_json(&store.settings.currency),
+            "version": env!("CARGO_PKG_VERSION"),
+            "screen": { "supported": crate::screen::supported(), "enabled": store.settings.remote.screen_enabled },
         })),
         ("GET", "/api/dashboard") => ApiResponse::ok(dashboard(store, parse_range(&req.query))),
         ("GET", "/api/items") => ApiResponse::ok(json!(store.items.iter().map(item_dto).collect::<Vec<_>>())),
         ("POST", "/api/items") | ("PUT", _) if m == "POST" || item_id.is_some() => {
-            let Ok(d) = serde_json::from_str::<ItemDto>(&req.body) else { return ApiResponse::err(400, "bad_request") };
+            let Some(d) = req.json::<ItemDto>() else { return ApiResponse::err(400, "bad_request") };
             if d.name.trim().is_empty() {
                 return ApiResponse::err(400, "name_required");
             }
@@ -531,14 +626,217 @@ pub fn handle(store: &mut Store, sessions: &mut Sessions, req: &ApiRequest) -> A
             let _ = store.save_items();
             ApiResponse::ok(json!({"ok": true})).changed()
         }
-        ("GET", "/api/settings") => ApiResponse::ok(json!(settings_dto(&store.settings))),
-        ("PUT", "/api/settings") => {
-            let Ok(d) = serde_json::from_str::<SettingsDto>(&req.body) else { return ApiResponse::err(400, "bad_request") };
-            apply_settings(&mut store.settings, &d);
-            if store.save_settings().is_err() {
+        // ---- full settings
+        ("GET", "/api/config") => ApiResponse::ok(config_json(&store.settings)),
+        ("PUT", "/api/config") => {
+            let Some(v) = req.json::<Value>() else { return ApiResponse::err(400, "bad_request") };
+            match apply_config(&store.settings, v) {
+                Ok(s) => {
+                    store.settings = s;
+                    if store.save_settings().is_err() {
+                        return ApiResponse::err(500, "save_failed");
+                    }
+                    crate::receipt::clear_image_cache();
+                    ApiResponse::ok(config_json(&store.settings)).changed()
+                }
+                Err(e) => ApiResponse::err(400, &e),
+            }
+        }
+
+        // ---- inventory
+        ("GET", "/api/stock/moves") => {
+            let limit = req.query.get("limit").and_then(|v| v.parse::<usize>().ok()).unwrap_or(200).min(2000);
+            ApiResponse::ok(json!(store.moves.iter().rev().take(limit).map(move_json).collect::<Vec<_>>()))
+        }
+        ("POST", "/api/stock") => {
+            #[derive(Deserialize)]
+            struct Adj {
+                item_id: u64,
+                #[serde(default)]
+                delta: Option<i64>,
+                #[serde(default)]
+                set: Option<i64>,
+                #[serde(default)]
+                restock: bool,
+                #[serde(default)]
+                note: String,
+            }
+            let Some(a) = req.json::<Adj>() else { return ApiResponse::err(400, "bad_request") };
+            let Some(item) = store.items.iter_mut().find(|i| i.id == a.item_id) else { return ApiResponse::err(404, "not_found") };
+            if !item.track_stock {
+                item.track_stock = true;
+                item.stock = 0;
+            }
+            let delta = match (a.set, a.delta) {
+                (Some(target), _) => target - item.stock,
+                (None, Some(d)) => d,
+                _ => return ApiResponse::err(400, "bad_request"),
+            };
+            let reason = if a.restock && delta > 0 { StockReason::Restock } else { StockReason::Adjust };
+            let note = if a.note.trim().is_empty() { "Web dashboard".to_string() } else { a.note.trim().chars().take(200).collect() };
+            if delta != 0 && store.adjust_stock(a.item_id, delta, reason, &note).is_err() {
                 return ApiResponse::err(500, "save_failed");
             }
-            ApiResponse::ok(json!(settings_dto(&store.settings))).changed()
+            let _ = store.save_items();
+            ApiResponse::ok(json!(store.items.iter().find(|i| i.id == a.item_id).map(item_dto))).changed()
+        }
+
+        // ---- images library (receipt logo, top-bar logo, image elements)
+        ("GET", "/api/images") => ApiResponse::ok(list_images(store)),
+        ("POST", "/api/images") => {
+            if req.body.len() > 8 << 20 {
+                return ApiResponse::err(413, "too_large");
+            }
+            let Ok(fmt) = image::guess_format(&req.body) else { return ApiResponse::err(400, "not_an_image") };
+            if image::load_from_memory_with_format(&req.body, fmt).is_err() {
+                return ApiResponse::err(400, "not_an_image");
+            }
+            let ext = fmt.extensions_str().first().copied().unwrap_or("png");
+            let name = format!("img-{}-{}.{ext}", chrono::Local::now().format("%Y%m%d%H%M%S"), hex(&random_bytes::<2>()));
+            let dir = images_dir(store);
+            if std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(dir.join(&name), &req.body)).is_err() {
+                return ApiResponse::err(500, "save_failed");
+            }
+            crate::receipt::clear_image_cache();
+            ApiResponse::ok(json!({"name": name})).changed()
+        }
+        ("GET", p) if p.starts_with("/api/images/") => match safe_image_name(&p["/api/images/".len()..]) {
+            Some(n) => match std::fs::read(images_dir(store).join(n)) {
+                Ok(b) => {
+                    let mut r = ApiResponse::bytes(image_type(n), b);
+                    r.headers.push(("Cache-Control".into(), "private, max-age=3600".into()));
+                    r
+                }
+                Err(_) => ApiResponse::err(404, "not_found"),
+            },
+            None => ApiResponse::err(400, "bad_name"),
+        },
+        ("DELETE", p) if p.starts_with("/api/images/") => match safe_image_name(&p["/api/images/".len()..]) {
+            Some(n) => {
+                let _ = std::fs::remove_file(images_dir(store).join(n));
+                crate::receipt::clear_image_cache();
+                ApiResponse::ok(json!({"ok": true})).changed()
+            }
+            None => ApiResponse::err(400, "bad_name"),
+        },
+
+        // ---- receipt designer
+        ("GET", "/api/receipt/kinds") => ApiResponse::ok(json!(ElKind::PALETTE
+            .iter()
+            .map(|k| json!({"kind": k, "label": k.label(), "font": k.has_font(), "value": k.is_value()}))
+            .collect::<Vec<_>>())),
+        ("GET", "/api/receipt/element") => {
+            let Some(kind) = req.query.get("kind").and_then(|k| kind_from(k)) else { return ApiResponse::err(400, "bad_kind") };
+            let id = req.query.get("id").and_then(|v| v.parse().ok()).unwrap_or(1);
+            let mut e = Element::new(kind, id);
+            let width = paper_from(req.query.get("paper").map(String::as_str).unwrap_or("")).printable_mm();
+            e.w = e.w.min(width);
+            e.x = ((width - e.w) / 2.0).max(0.0);
+            ApiResponse::ok(json!(e))
+        }
+        ("GET", "/api/receipt/template") => {
+            let t = template_from(req.query.get("name").map(String::as_str).unwrap_or(""));
+            let paper = paper_from(req.query.get("paper").map(String::as_str).unwrap_or(""));
+            ApiResponse::ok(json!(ReceiptDesign::template(t, paper)))
+        }
+        ("POST", "/api/receipt/preview") => {
+            // Body: the receipt part of the settings being edited.
+            let Some(rc) = req.json::<ReceiptConfig>() else { return ApiResponse::err(400, "bad_request") };
+            let mut s = store.settings.clone();
+            s.receipt = rc;
+            let sale = crate::receipt::sample_sale(&s);
+            let mode = if req.query.get("mode").map(String::as_str) == Some("design") { crate::receipt::Mode::Design } else { crate::receipt::Mode::Print };
+            let r = crate::receipt::render(&s.receipt.design, &sale, &s, &images_dir(store), mode);
+            png_response(&r)
+        }
+
+        // ---- printer
+        ("GET", "/api/printers") => ApiResponse::later(|| ApiResponse::ok(json!(crate::printer::list_system_printers()))),
+        ("POST", "/api/printer/test") => {
+            // Body: the settings being edited (printer + receipt), so it can be tried before saving.
+            let Some(v) = req.json::<Value>() else { return ApiResponse::err(400, "bad_request") };
+            let s = match apply_config(&store.settings, v) {
+                Ok(s) => s,
+                Err(e) => return ApiResponse::err(400, &e),
+            };
+            let dir = images_dir(store);
+            ApiResponse::later(move || {
+                let sale = crate::receipt::sample_sale(&s);
+                match crate::printer::send(&s.printer, &crate::receipt::print_job(&sale, &s, &dir)) {
+                    Ok(()) => ApiResponse::ok(json!({"ok": true})),
+                    Err(e) => ApiResponse::err(502, &format!("{e:#}")),
+                }
+            })
+        }
+
+        // ---- backup (.posconfig, same file as the POS's Settings → Export)
+        ("GET", "/api/backup") => {
+            let tmp = std::env::temp_dir().join(format!("bpos-web-backup-{}.posconfig", hex(&random_bytes::<6>())));
+            let r = store.export_bundle(&tmp).ok().and_then(|_| std::fs::read(&tmp).ok());
+            let _ = std::fs::remove_file(&tmp);
+            // This computer's web access doesn't belong in a backup.
+            let r = r.and_then(|b| serde_json::from_slice::<Value>(&b).ok()).map(|mut v| {
+                if let Some(rm) = v.pointer_mut("/settings/remote") {
+                    rm["password_hash"] = json!("");
+                    rm["tunnel_token"] = json!("");
+                    rm["enabled"] = json!(false);
+                }
+                serde_json::to_vec_pretty(&v).unwrap_or_default()
+            });
+            match r {
+                Some(b) => ApiResponse::bytes("application/json", b)
+                    .download(&format!("bermudapos-{}.{}", chrono::Local::now().format("%Y%m%d-%H%M"), crate::store::BUNDLE_EXT)),
+                None => ApiResponse::err(500, "export_failed"),
+            }
+        }
+        ("POST", "/api/backup") => {
+            let with_sales = req.query.get("sales").is_some_and(|v| v == "1");
+            let tmp = std::env::temp_dir().join(format!("bpos-web-import-{}.posconfig", hex(&random_bytes::<6>())));
+            if std::fs::write(&tmp, &req.body).is_err() {
+                return ApiResponse::err(500, "save_failed");
+            }
+            let keep = store.settings.remote.clone();
+            let r = store.import_bundle(&tmp, with_sales);
+            let _ = std::fs::remove_file(&tmp);
+            // Keep this computer's web access as it is.
+            store.settings.remote = keep;
+            let _ = store.save_settings();
+            crate::receipt::clear_image_cache();
+            match r {
+                Ok(()) => ApiResponse::ok(json!({"ok": true})).changed(),
+                Err(e) => ApiResponse::err(400, &format!("{e:#}")),
+            }
+        }
+
+        // ---- remote screen (only when switched on in the POS)
+        ("GET", "/api/screen/frame") | ("POST", "/api/screen/input") if !store.settings.remote.screen_enabled => {
+            ApiResponse::err(403, "screen_off")
+        }
+        ("GET", "/api/screen/frame") => {
+            let w = req.query.get("w").and_then(|v| v.parse::<u32>().ok()).unwrap_or(1280).clamp(320, 2560);
+            let q = req.query.get("q").and_then(|v| v.parse::<u8>().ok()).unwrap_or(60);
+            let last = req.query.get("last").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+            ApiResponse::later(move || match crate::screen::capture(w, q, last) {
+                Ok(Some(f)) => {
+                    let mut r = ApiResponse::bytes("image/jpeg", f.jpeg);
+                    r.headers.push(("X-Screen".into(), format!("{}x{}", f.width, f.height)));
+                    r.headers.push(("X-Frame".into(), f.hash.to_string()));
+                    r
+                }
+                Ok(None) => {
+                    let mut r = ApiResponse::bytes("image/jpeg", vec![]);
+                    r.status = 204;
+                    r
+                }
+                Err(e) => ApiResponse::err(500, &e.to_string()),
+            })
+        }
+        ("POST", "/api/screen/input") => {
+            let Some(evs) = req.json::<Vec<crate::screen::Input>>() else { return ApiResponse::err(400, "bad_request") };
+            ApiResponse::later(move || match crate::screen::send_input(&evs) {
+                Ok(()) => ApiResponse::ok(json!({"ok": true})),
+                Err(e) => ApiResponse::err(500, &e.to_string()),
+            })
         }
         ("POST", "/api/password") => {
             #[derive(Deserialize)]
@@ -548,7 +846,7 @@ pub fn handle(store: &mut Store, sessions: &mut Sessions, req: &ApiRequest) -> A
                 #[serde(default)]
                 username: String,
             }
-            let Ok(p) = serde_json::from_str::<Pw>(&req.body) else { return ApiResponse::err(400, "bad_request") };
+            let Some(p) = req.json::<Pw>() else { return ApiResponse::err(400, "bad_request") };
             if !verify_password(&p.current, &rs.password_hash) {
                 return ApiResponse::err(403, "wrong_password");
             }
@@ -574,13 +872,7 @@ pub fn handle(store: &mut Store, sessions: &mut Sessions, req: &ApiRequest) -> A
             match bytes {
                 Some(b) => {
                     let name = crate::export::default_path(range).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "export.xlsx".into());
-                    ApiResponse {
-                        status: 200,
-                        content_type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet".into(),
-                        body: b,
-                        headers: vec![("Content-Disposition".into(), format!("attachment; filename=\"{name}\""))],
-                        changed: false,
-                    }
+                    ApiResponse::bytes("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", b).download(&name)
                 }
                 None => ApiResponse::err(500, "export_failed"),
             }
@@ -618,7 +910,7 @@ fn parse_query(q: &str) -> HashMap<String, String> {
 fn security_headers(resp: &mut Vec<(String, String)>) {
     resp.push((
         "Content-Security-Policy".into(),
-        "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'".into(),
+        "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'".into(),
     ));
     resp.push(("X-Content-Type-Options".into(), "nosniff".into()));
     resp.push(("Referrer-Policy".into(), "no-referrer".into()));
@@ -650,8 +942,8 @@ pub fn start(port: u16, jobs: async_channel::Sender<Job>) -> anyhow::Result<Serv
                 if method != "GET" && header("X-Requested-With").as_deref() != Some("bermuda") {
                     (403, "application/json".into(), br#"{"error":"forbidden"}"#.to_vec(), vec![])
                 } else {
-                    let mut body = String::new();
-                    let _ = rq.as_reader().take(2 << 20).read_to_string(&mut body);
+                    let mut body = Vec::new();
+                    let _ = rq.as_reader().take(64 << 20).read_to_end(&mut body);
                     let (tx, rx) = std::sync::mpsc::channel();
                     let req = ApiRequest { method, path: path.clone(), query: parse_query(query), body, session, https };
                     if jobs.send_blocking(Job { req, reply: tx }).is_err() {
@@ -756,11 +1048,11 @@ mod tests {
         assert_eq!(handle(&mut st, &mut ss, &req("DELETE", &format!("/api/items/{}", created.id), "", s)).status, 200);
         assert!(!st.items.iter().any(|i| i.id == created.id));
 
-        let r = handle(&mut st, &mut ss, &req("GET", "/api/settings", "", s));
-        let mut d: SettingsDto = serde_json::from_slice(&r.body).unwrap();
-        d.store_name = "Toko Web".into();
-        d.tax_percent = 11.0;
-        let r = handle(&mut st, &mut ss, &req("PUT", "/api/settings", &serde_json::to_string(&d).unwrap(), s));
+        let r = handle(&mut st, &mut ss, &req("GET", "/api/config", "", s));
+        let mut d: Value = serde_json::from_slice(&r.body).unwrap();
+        d["store"]["name"] = json!("Toko Web");
+        d["tax"]["percent"] = json!(11.0);
+        let r = handle(&mut st, &mut ss, &req("PUT", "/api/config", &d.to_string(), s));
         assert_eq!(r.status, 200);
         assert_eq!(st.settings.store.name, "Toko Web");
         assert_eq!(st.settings.tax.percent, 11.0);
@@ -776,6 +1068,101 @@ mod tests {
         let r = handle(&mut st, &mut ss, &req("GET", "/api/export.xlsx", "", s));
         assert_eq!(r.status, 200);
         assert_eq!(&r.body[..2], b"PK");
+    }
+
+    #[test]
+    fn config_secrets_and_pos_only_fields() {
+        let (mut st, mut ss) = (store(), Sessions::default());
+        st.settings.payments.midtrans.server_key = "SB-Mid-server-SECRET".into();
+        st.settings.remote.enabled = true;
+        st.settings.remote.port = 17865;
+        let t = login(&mut st, &mut ss);
+        let s = Some(t.as_str());
+        let r = handle(&mut st, &mut ss, &req("GET", "/api/config", "", s));
+        let text = String::from_utf8(r.body.clone()).unwrap();
+        assert!(!text.contains("SECRET") && !text.contains("pbkdf2"), "secrets must not leave the POS");
+        let mut v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["_secrets"]["/payments/midtrans/server_key"], json!(true));
+        assert_eq!(v["_secrets"]["/payments/doku/client_secret"], json!(false));
+        // Empty secret keeps the old one; a new one replaces it.
+        v["printer"]["copies"] = json!(2);
+        v["remote"]["enabled"] = json!(false);
+        v["remote"]["port"] = json!(80);
+        v["remote"]["screen_enabled"] = json!(true);
+        v["payments"]["doku"]["client_secret"] = json!("new-doku-secret");
+        v["receipt"]["design"]["elements"][0]["font_size"] = json!(500.0);
+        assert_eq!(handle(&mut st, &mut ss, &req("PUT", "/api/config", &v.to_string(), s)).status, 200);
+        assert_eq!(st.settings.payments.midtrans.server_key, "SB-Mid-server-SECRET");
+        assert_eq!(st.settings.payments.doku.client_secret, "new-doku-secret");
+        assert_eq!(st.settings.printer.copies, 2);
+        assert!(st.settings.remote.enabled && st.settings.remote.port == 17865 && !st.settings.remote.screen_enabled);
+        assert_eq!(st.settings.receipt.design.elements[0].font_size, 72.0);
+        // Bad token and bad types are refused.
+        v["remote"]["tunnel_token"] = json!("not-a-token");
+        assert_eq!(handle(&mut st, &mut ss, &req("PUT", "/api/config", &v.to_string(), s)).status, 400);
+        assert_eq!(handle(&mut st, &mut ss, &req("PUT", "/api/config", r#"{"tax":{"percent":"lots"}}"#, s)).status, 400);
+    }
+
+    #[test]
+    fn stock_images_receipt_backup_screen() {
+        let (mut st, mut ss) = (store(), Sessions::default());
+        let t = login(&mut st, &mut ss);
+        let s = Some(t.as_str());
+        let id = st.items[0].id;
+        let r = handle(&mut st, &mut ss, &req("POST", "/api/stock", &format!(r#"{{"item_id":{id},"set":12,"note":"count"}}"#), s));
+        assert_eq!(r.status, 200);
+        let r = handle(&mut st, &mut ss, &req("POST", "/api/stock", &format!(r#"{{"item_id":{id},"delta":5,"restock":true}}"#), s));
+        assert_eq!(r.status, 200);
+        assert_eq!(st.items[0].stock, 17);
+        let r = handle(&mut st, &mut ss, &req("GET", "/api/stock/moves", "", s));
+        let moves: Value = serde_json::from_slice(&r.body).unwrap();
+        assert_eq!(moves[0]["delta"], 5);
+        assert_eq!(moves[0]["after"], 17);
+
+        // Images: upload a real PNG, list, fetch, reject junk and path tricks.
+        let mut png = vec![];
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([0, 0, 0, 255])).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        let mut up = req("POST", "/api/images", "", s);
+        up.body = png.clone();
+        let r = handle(&mut st, &mut ss, &up);
+        let name = serde_json::from_slice::<Value>(&r.body).unwrap()["name"].as_str().unwrap().to_string();
+        assert!(name.ends_with(".png"));
+        let r = handle(&mut st, &mut ss, &req("GET", &format!("/api/images/{name}"), "", s));
+        assert_eq!(r.body, png);
+        assert_eq!(handle(&mut st, &mut ss, &req("GET", "/api/images/..%2Fsettings.json", "", s)).status, 400);
+        assert_eq!(handle(&mut st, &mut ss, &req("POST", "/api/images", "hello", s)).status, 400);
+
+        // Receipt: preview renders a PNG, templates and new elements come back.
+        let rc = serde_json::to_string(&st.settings.receipt).unwrap();
+        let r = handle(&mut st, &mut ss, &req("POST", "/api/receipt/preview", &rc, s));
+        assert_eq!(&r.body[1..4], b"PNG");
+        let mut q = req("GET", "/api/receipt/element", "", s);
+        q.query.insert("kind".into(), "Qr".into());
+        let e: Element = serde_json::from_slice(&handle(&mut st, &mut ss, &q).body).unwrap();
+        assert_eq!(e.kind, ElKind::Qr);
+        let mut q = req("GET", "/api/receipt/template", "", s);
+        q.query.insert("name".into(), "classic".into());
+        q.query.insert("paper".into(), "Mm80".into());
+        let d: ReceiptDesign = serde_json::from_slice(&handle(&mut st, &mut ss, &q).body).unwrap();
+        assert_eq!(d.paper, PaperWidth::Mm80);
+
+        // Backup round trip; web access settings stay out of the file and stay as they are.
+        st.settings.remote.tunnel_token = "TOKEN-SHOULD-NOT-LEAK".into();
+        let r = handle(&mut st, &mut ss, &req("GET", "/api/backup", "", s));
+        let file = r.body.clone();
+        assert!(!String::from_utf8_lossy(&file).contains("TOKEN-SHOULD-NOT-LEAK"));
+        st.settings.store.name = "Changed".into();
+        let mut imp = req("POST", "/api/backup", "", s);
+        imp.body = file;
+        assert_eq!(handle(&mut st, &mut ss, &imp).status, 200);
+        assert_ne!(st.settings.store.name, "Changed");
+        assert_eq!(st.settings.remote.tunnel_token, "TOKEN-SHOULD-NOT-LEAK");
+
+        // Remote screen is refused until switched on in the POS.
+        assert_eq!(handle(&mut st, &mut ss, &req("GET", "/api/screen/frame", "", s)).status, 403);
+        st.settings.remote.screen_enabled = true;
+        let r = handle(&mut st, &mut ss, &req("GET", "/api/screen/frame", "", s));
+        assert!(r.later.is_some());
     }
 
     #[test]

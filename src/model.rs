@@ -755,11 +755,14 @@ pub struct RemoteSettings {
     pub domain: String,
     /// Local port the dashboard listens on (127.0.0.1 only).
     pub port: u16,
+    /// Let the web dashboard see and control this computer's screen.
+    /// Only changeable in the POS itself.
+    pub screen_enabled: bool,
 }
 
 impl Default for RemoteSettings {
     fn default() -> Self {
-        Self { enabled: false, username: "admin".into(), password_hash: String::new(), tunnel_token: String::new(), domain: String::new(), port: 17865 }
+        Self { enabled: false, username: "admin".into(), password_hash: String::new(), tunnel_token: String::new(), domain: String::new(), port: 17865, screen_enabled: false }
     }
 }
 

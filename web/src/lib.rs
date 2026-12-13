@@ -2,11 +2,16 @@
 //! compiled to WebAssembly and served by the POS itself.
 
 mod api;
+mod cfg;
 mod i18n;
 mod icons;
+mod inventory;
+mod receipt;
+mod screen;
+mod settings;
 mod style;
 
-use api::{ApiError, Currency, Dashboard, Item, Me, Settings};
+use api::{ApiError, Currency, Dashboard, Item, Me};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use wasm_bindgen::prelude::*;
@@ -30,17 +35,23 @@ pub fn start() {
 enum Page {
     Dashboard,
     Items,
+    Inventory,
     Sales,
+    Receipt,
+    Screen,
     Settings,
 }
 
 impl Page {
-    const ALL: [Page; 4] = [Page::Dashboard, Page::Items, Page::Sales, Page::Settings];
+    const ALL: [Page; 7] = [Page::Dashboard, Page::Items, Page::Inventory, Page::Sales, Page::Receipt, Page::Screen, Page::Settings];
     fn key(self) -> &'static str {
         match self {
             Page::Dashboard => "dashboard",
             Page::Items => "items",
+            Page::Inventory => "inventory",
             Page::Sales => "sales",
+            Page::Receipt => "receipt",
+            Page::Screen => "screen",
             Page::Settings => "settings",
         }
     }
@@ -48,7 +59,10 @@ impl Page {
         match self {
             Page::Dashboard => "layout-dashboard",
             Page::Items => "package",
+            Page::Inventory => "boxes",
             Page::Sales => "receipt-text",
+            Page::Receipt => "printer",
+            Page::Screen => "monitor",
             Page::Settings => "settings",
         }
     }
@@ -71,6 +85,10 @@ impl Ctx {
     }
     fn tu(&self, key: &str) -> &'static str {
         i18n::t(&self.lang.get_untracked(), key)
+    }
+    /// Translation if `key` is one, else the text itself (brand names etc.).
+    fn t_or(&self, key: &'static str) -> &'static str {
+        i18n::lookup(&self.lang.get(), key).unwrap_or(key)
     }
     fn toast(&self, msg: impl Into<String>) {
         let msg = msg.into();
@@ -226,7 +244,7 @@ fn Shell() -> impl IntoView {
     view! {
         <div class="app">
             <nav class="rail">
-                {Page::ALL.into_iter().map(|p| view! {
+                {Page::ALL.into_iter().filter(|p| *p != Page::Screen || c.me.get_untracked().is_some_and(|m| m.screen.supported)).map(|p| view! {
                     <button class="rail-item" class:active=move || page.get() == p on:click=move |_| page.set(p)>
                         <span class="ind">{icon(p.icon())}</span>
                         <span class="label-m">{move || c.t(p.key())}</span>
@@ -246,7 +264,10 @@ fn Shell() -> impl IntoView {
                     Page::Dashboard => view! { <DashboardPage/> }.into_any(),
                     Page::Items => view! { <ItemsPage/> }.into_any(),
                     Page::Sales => view! { <SalesPage/> }.into_any(),
-                    Page::Settings => view! { <SettingsPage/> }.into_any(),
+                    Page::Inventory => view! { <inventory::InventoryPage/> }.into_any(),
+                    Page::Receipt => view! { <receipt::ReceiptPage/> }.into_any(),
+                    Page::Screen => view! { <screen::ScreenPage/> }.into_any(),
+                    Page::Settings => view! { <settings::SettingsPage/> }.into_any(),
                 }}
             </main>
         </div>
@@ -661,190 +682,3 @@ fn SalesPage() -> impl IntoView {
     }
 }
 
-// ------------------------------------------------------------------ settings
-
-#[component]
-fn SettingsPage() -> impl IntoView {
-    let c = ctx();
-    let s = RwSignal::new(None::<Settings>);
-    spawn_local(async move {
-        match api::get::<Settings>("/api/settings").await {
-            Ok(v) => s.set(Some(v)),
-            Err(e) => c.fail(e),
-        }
-    });
-    view! {
-        <div class="page">
-            <div class="top"><h1 class="headline-m grow">{move || c.t("settings")}</h1></div>
-            {move || match s.get() {
-                None => view! { <div class="progress"></div> }.into_any(),
-                Some(v) => view! { <SettingsForm initial=v/> }.into_any(),
-            }}
-            <PasswordCard/>
-        </div>
-    }
-}
-
-#[component]
-fn SettingsForm(initial: Settings) -> impl IntoView {
-    let c = ctx();
-    let st = RwSignal::new(initial.clone());
-    let presets = RwSignal::new(initial.discount_presets.iter().map(|p| format!("{p}")).collect::<Vec<_>>().join(", "));
-    let busy = RwSignal::new(false);
-
-    // Text input bound to one settings field.
-    let text = move |label: &'static str, get: fn(&Settings) -> String, set: fn(&mut Settings, String)| {
-        view! {
-            <div class="field">
-                <input prop:value=move || get(&st.get()) on:input=move |e| { let v = event_target_value(&e); st.update(|s| set(s, v)) }/>
-                <label>{move || c.t(label)}</label>
-            </div>
-        }
-    };
-    let toggle = move |label: &'static str, get: fn(&Settings) -> bool, set: fn(&mut Settings, bool)| {
-        view! {
-            <div class="switch-row">
-                <span class="grow label-l">{move || c.t(label)}</span>
-                <button type="button" role="switch" class="switch" class:on=move || get(&st.get()) on:click=move |_| st.update(|s| { let v = !get(s); set(s, v) })></button>
-            </div>
-        }
-    };
-    let save = move |_| {
-        let mut body = st.get_untracked();
-        body.discount_presets = presets.get_untracked().split([',', ' ', ';']).filter_map(|p| p.trim().replace('%', "").parse::<f32>().ok()).collect();
-        busy.set(true);
-        spawn_local(async move {
-            match api::put::<Settings>("/api/settings", &body).await {
-                Ok(v) => {
-                    c.lang.set(v.language.clone());
-                    if let Ok(me) = api::get::<Me>("/api/me").await {
-                        c.me.set(Some(me));
-                    }
-                    st.set(v);
-                    c.toast(c.tu("saved"));
-                }
-                Err(e) => c.fail(e),
-            }
-            busy.set(false);
-        });
-    };
-    view! {
-        <div class="card">
-            <h2 class="title-m">{move || c.t("store")}</h2>
-            <div class="form">
-                {text("store_name", |s| s.store_name.clone(), |s, v| s.store_name = v)}
-                {text("phone", |s| s.phone.clone(), |s, v| s.phone = v)}
-                {text("address", |s| s.address.clone(), |s, v| s.address = v)}
-                {text("footer", |s| s.footer.clone(), |s, v| s.footer = v)}
-                {text("receipt_prefix", |s| s.receipt_prefix.clone(), |s, v| s.receipt_prefix = v)}
-                <div class="field">
-                    <select on:change=move |e| { let v = event_target_value(&e); st.update(|s| s.language = v) } prop:value=move || st.get().language>
-                        <option value="id">"Bahasa Indonesia"</option>
-                        <option value="en">"English"</option>
-                    </select>
-                    <label>{move || c.t("language")}</label>
-                </div>
-            </div>
-        </div>
-        <div class="card">
-            <h2 class="title-m">{move || c.t("money")}</h2>
-            <div class="form">
-                {text("currency_symbol", |s| s.currency_symbol.clone(), |s, v| s.currency_symbol = v)}
-                <div class="field">
-                    <select on:change=move |e| { let v = event_target_value(&e); st.update(|s| s.decimals = v.parse().unwrap_or(0)) } prop:value=move || st.get().decimals.to_string()>
-                        <option value="0">"0"</option>
-                        <option value="2">"2"</option>
-                    </select>
-                    <label>{move || c.t("decimals")}</label>
-                </div>
-                {text("tax_label", |s| s.tax_label.clone(), |s, v| s.tax_label = v)}
-                {text("tax_percent", |s| format!("{}", s.tax_percent), |s, v| s.tax_percent = v.replace(',', ".").parse().unwrap_or(0.0))}
-                <div class="field">
-                    <input prop:value=move || presets.get() on:input=move |e| presets.set(event_target_value(&e))/>
-                    <label>{move || c.t("discount_presets")}</label>
-                </div>
-                {text("max_discount", |s| format!("{}", s.max_discount), |s, v| s.max_discount = v.replace(',', ".").parse().unwrap_or(100.0))}
-            </div>
-            {toggle("dot_thousands", |s| s.dot_thousands, |s, v| s.dot_thousands = v)}
-            {toggle("tax_inclusive", |s| s.tax_inclusive, |s, v| s.tax_inclusive = v)}
-        </div>
-        <div class="card">
-            <h2 class="title-m">{move || c.t("payments")}</h2>
-            {toggle("cash_enabled", |s| s.cash_enabled, |s, v| s.cash_enabled = v)}
-            <div class="form">
-                <div class="field">
-                    <select on:change=move |e| { let v = event_target_value(&e); st.update(|s| s.gateway = v) } prop:value=move || st.get().gateway>
-                        <option value="none">{move || c.t("none")}</option>
-                        <option value="doku">"DOKU"</option>
-                        <option value="midtrans">"Midtrans"</option>
-                        <option value="netzme">"Netzme"</option>
-                    </select>
-                    <label>{move || c.t("gateway")}</label>
-                </div>
-            </div>
-            {toggle("production", |s| s.production, |s, v| s.production = v)}
-            <p class="body-s muted" style="margin:0">{move || c.t("keys_note")}</p>
-            {toggle("block_oos", |s| s.block_out_of_stock, |s, v| s.block_out_of_stock = v)}
-            <div style="display:flex;justify-content:flex-end">
-                <button class="btn filled" disabled=move || busy.get() on:click=save>{icon("check")}{move || c.t("save")}</button>
-            </div>
-        </div>
-    }
-}
-
-#[component]
-fn PasswordCard() -> impl IntoView {
-    let c = ctx();
-    let username = RwSignal::new(c.me.get_untracked().map(|m| m.username).unwrap_or_default());
-    let (cur, new, again) = (RwSignal::new(String::new()), RwSignal::new(String::new()), RwSignal::new(String::new()));
-    let err = RwSignal::new(None::<&'static str>);
-    let submit = move |ev: leptos::ev::SubmitEvent| {
-        ev.prevent_default();
-        err.set(None);
-        if new.get_untracked().chars().count() < 8 {
-            return err.set(Some(c.tu("password_short")));
-        }
-        if new.get_untracked() != again.get_untracked() {
-            return err.set(Some(c.tu("password_mismatch")));
-        }
-        let body = serde_json::json!({ "current": cur.get_untracked(), "new": new.get_untracked(), "username": username.get_untracked() });
-        spawn_local(async move {
-            match api::post::<serde_json::Value>("/api/password", &body).await {
-                Ok(_) => {
-                    cur.set(String::new());
-                    new.set(String::new());
-                    again.set(String::new());
-                    c.toast(c.tu("password_changed"));
-                }
-                Err(ApiError::Code(403, _)) => err.set(Some(c.tu("wrong_password"))),
-                Err(e) => c.fail(e),
-            }
-        });
-    };
-    let pw = move |label: &'static str, sig: RwSignal<String>, ac: &'static str| {
-        view! {
-            <div class="field" class:err=move || err.get().is_some()>
-                <input type="password" autocomplete=ac prop:value=move || sig.get() on:input=move |e| sig.set(event_target_value(&e))/>
-                <label>{move || c.t(label)}</label>
-            </div>
-        }
-    };
-    view! {
-        <form class="card" on:submit=submit>
-            <h2 class="title-m">{move || c.t("account")}</h2>
-            <div class="form">
-                <div class="field">
-                    <input autocomplete="username" prop:value=move || username.get() on:input=move |e| username.set(event_target_value(&e))/>
-                    <label>{move || c.t("username")}</label>
-                </div>
-                {pw("current_password", cur, "current-password")}
-                {pw("new_password", new, "new-password")}
-                {pw("confirm_password", again, "new-password")}
-            </div>
-            {move || err.get().map(|e| view! { <span class="body-s error-text">{e}</span> })}
-            <div style="display:flex;justify-content:flex-end">
-                <button type="submit" class="btn tonal">{move || c.t("change_password")}</button>
-            </div>
-        </form>
-    }
-}

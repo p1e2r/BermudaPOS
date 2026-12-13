@@ -3,7 +3,7 @@ name = "kasir"
 license = "MIT"
 description = "BermudaPOS: native GPUI point of sale"
 repository = "https://github.com/p1e2r/BermudaPOS"
-version = "0.2.4"
+version = "0.3.0"
 edition = "2024"
 
 [dependencies]
@@ -61,6 +61,11 @@ opt-level = "s"
 lto = "thin"
 codegen-units = 16
 strip = true
+
+# Remote screen (web dashboard): screen capture + input, Windows and macOS only.
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+xcap = { version = "0.10", default-features = false }
+enigo = "0.6"
 
 [build-dependencies]
 bpos-winres = { path = "winres" }

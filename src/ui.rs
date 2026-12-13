@@ -502,11 +502,23 @@ impl Kasir {
                     cx.spawn(async move |this, cx| {
                         while let Ok(job) = rx.recv().await {
                             let alive = this.update(cx, |this, cx| {
-                                let r = kasir::remote::handle(&mut this.store, &mut this.remote.sessions, &job.req);
-                                if r.changed {
+                                let mut r = kasir::remote::handle(&mut this.store, &mut this.remote.sessions, &job.req);
+                                let changed = r.changed;
+                                match r.later.take() {
+                                    // Printing, screen capture…: off the UI thread.
+                                    Some(work) => {
+                                        let reply = job.reply;
+                                        std::thread::spawn(move || {
+                                            let _ = reply.send(work());
+                                        });
+                                    }
+                                    None => {
+                                        let _ = job.reply.send(r);
+                                    }
+                                }
+                                if changed {
                                     this.on_remote_change(cx);
                                 }
-                                let _ = job.reply.send(r);
                             });
                             if alive.is_err() {
                                 break;
@@ -514,6 +526,7 @@ impl Kasir {
                         }
                     })
                     .detach();
+                    self.watch_screen(cx);
                 }
                 Err(e) => self.remote.error = Some(e.to_string()),
             }
@@ -558,9 +571,36 @@ impl Kasir {
     /// Items or settings were changed from the web dashboard.
     fn on_remote_change(&mut self, cx: &mut Context<Self>) {
         kasir::i18n::set_lang(if self.store.settings.language == "en" { kasir::i18n::Lang::En } else { kasir::i18n::Lang::Id });
-        self.remote.reload_inputs = true;
+        self.draft = self.store.settings.clone();
+        self.designer.draft = self.store.settings.receipt.design.clone();
+        self.designer.selected = None;
         self.designer.dirty = true;
+        self.remote.reload_inputs = true;
+        // A new tunnel token or domain from the web takes effect now.
+        self.sync_remote(cx);
         cx.notify();
+    }
+
+    /// Repaint when the "someone is viewing this screen" notice changes.
+    fn watch_screen(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let mut shown = false;
+            loop {
+                cx.background_executor().timer(Duration::from_millis(1000)).await;
+                let keep = this.update(cx, |this, cx| {
+                    let now = kasir::screen::in_use();
+                    if now != shown {
+                        shown = now;
+                        cx.notify();
+                    }
+                    this.remote.server.is_some()
+                });
+                if !matches!(keep, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     fn cur(&self) -> &Currency {
@@ -1647,6 +1687,7 @@ impl Render for Kasir {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if std::mem::take(&mut self.remote.reload_inputs) {
             self.load_settings_inputs(window, cx);
+            apply_theme(self.store.settings.dark_mode, Some(window), cx);
         }
         let p = pal(cx, self.store.settings.dark_mode);
         let body = match self.tab {
@@ -1673,6 +1714,7 @@ impl Render for Kasir {
                             .flex_1()
                             .min_w_0()
                             .h_full()
+                            .when(kasir::screen::in_use(), |c| c.child(self.render_screen_notice(&p)))
                             .child(self.render_update_banner(&p, cx))
                             .child(div().flex_1().min_h_0().child(body)),
                     ),
@@ -1710,6 +1752,22 @@ impl Render for Kasir {
 }
 
 impl Kasir {
+    fn render_screen_notice(&self, p: &Pal) -> AnyElement {
+        h_flex()
+            .mx_6()
+            .mt_4()
+            .px_5()
+            .py_3()
+            .gap_3()
+            .items_center()
+            .rounded_2xl()
+            .bg(p.danger)
+            .text_color(gpui::white())
+            .child(div().size(px(10.)).rounded_full().bg(gpui::white()).flex_none())
+            .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(tr("This screen is being viewed from the web dashboard")))
+            .into_any_element()
+    }
+
     fn render_update_banner(&self, p: &Pal, cx: &mut Context<Self>) -> AnyElement {
         let (text, installing) = match &self.update {
             UpdateState::Available(r) => (ftr("A new version ({}) is available", &[&r.version as &dyn std::fmt::Display]), false),
@@ -4250,6 +4308,13 @@ impl Kasir {
                 this.draft.remote.enabled = *v;
                 cx.notify();
             })))
+            .when(kasir::screen::supported(), |c| {
+                c.child(Switch::new("rm-screen").label(tr("Allow remote screen (see and control this computer)")).checked(d.remote.screen_enabled).on_click(cx.listener(|this, v: &bool, _, cx| {
+                    this.draft.remote.screen_enabled = *v;
+                    cx.notify();
+                })))
+                .child(div().text_xs().text_color(p.muted).child(tr("Anyone signed in to the web dashboard can then use this computer. A red notice shows here while they do. Can only be switched on here, not from the web.")))
+            })
             .child(
                 h_flex()
                     .gap_3()

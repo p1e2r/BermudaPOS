@@ -52,11 +52,20 @@ impl Currency {
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default)]
+pub struct ScreenInfo {
+    pub supported: bool,
+    pub enabled: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
 pub struct Me {
     pub username: String,
     pub language: String,
     pub store_name: String,
     pub currency: Currency,
+    pub version: String,
+    pub screen: ScreenInfo,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -70,29 +79,6 @@ pub struct Item {
     pub track_stock: bool,
     pub stock: i64,
     pub low_stock: i64,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
-#[serde(default)]
-pub struct Settings {
-    pub language: String,
-    pub store_name: String,
-    pub address: String,
-    pub phone: String,
-    pub footer: String,
-    pub currency_symbol: String,
-    pub decimals: u8,
-    pub dot_thousands: bool,
-    pub tax_percent: f64,
-    pub tax_inclusive: bool,
-    pub tax_label: String,
-    pub discount_presets: Vec<f32>,
-    pub max_discount: f32,
-    pub cash_enabled: bool,
-    pub gateway: String,
-    pub production: bool,
-    pub receipt_prefix: String,
-    pub block_out_of_stock: bool,
 }
 
 #[derive(Deserialize, Clone, Debug, Default, PartialEq)]
@@ -143,6 +129,52 @@ pub struct Dashboard {
     pub top: Vec<Top>,
     pub low_stock: Vec<Low>,
     pub recent: Vec<Recent>,
+}
+
+async fn check(resp: gloo_net::http::Response) -> Result<gloo_net::http::Response, ApiError> {
+    let status = resp.status();
+    if status == 401 {
+        let v: Value = resp.json().await.unwrap_or_default();
+        let code = v["error"].as_str().unwrap_or("").to_string();
+        return Err(if code == "wrong_login" { ApiError::Code(401, code) } else { ApiError::Login });
+    }
+    if !(200..300).contains(&status) {
+        let v: Value = resp.json().await.unwrap_or_default();
+        return Err(ApiError::Code(status, v["error"].as_str().unwrap_or("error").to_string()));
+    }
+    Ok(resp)
+}
+
+/// Upload raw bytes (images, backups).
+pub async fn post_bytes(url: &str, bytes: &[u8]) -> Result<Value, ApiError> {
+    let arr = js_sys::Uint8Array::from(bytes);
+    let req = with_headers(Request::post(url)).header("Content-Type", "application/octet-stream").body(arr).map_err(|_| ApiError::Network)?;
+    let resp = check(req.send().await.map_err(|_| ApiError::Network)?).await?;
+    resp.json::<Value>().await.map_err(|_| ApiError::Network)
+}
+
+/// A binary response (PNG/JPEG) as an object URL for <img>, with its headers.
+/// `None` for 204 (nothing new).
+pub async fn fetch_image(url: &str, json_body: Option<&Value>) -> Result<Option<(String, gloo_net::http::Headers)>, ApiError> {
+    let req = match json_body {
+        Some(b) => with_headers(Request::post(url)).json(b).map_err(|_| ApiError::Network)?,
+        None => with_headers(Request::get(url)).build().map_err(|_| ApiError::Network)?,
+    };
+    let resp = req.send().await.map_err(|_| ApiError::Network)?;
+    if resp.status() == 204 {
+        return Ok(None);
+    }
+    let resp = check(resp).await?;
+    let headers = resp.headers();
+    let ctype = headers.get("content-type").unwrap_or_else(|| "image/png".into());
+    let bytes = resp.binary().await.map_err(|_| ApiError::Network)?;
+    let arr = js_sys::Uint8Array::from(bytes.as_slice());
+    let parts = js_sys::Array::of1(&arr);
+    let opts = web_sys::BlobPropertyBag::new();
+    opts.set_type(&ctype);
+    let blob = web_sys::Blob::new_with_u8_array_sequence_and_options(&parts, &opts).map_err(|_| ApiError::Network)?;
+    let url = web_sys::Url::create_object_url_with_blob(&blob).map_err(|_| ApiError::Network)?;
+    Ok(Some((url, headers)))
 }
 
 async fn send<T: DeserializeOwned>(req: Result<Request, gloo_net::Error>) -> Result<T, ApiError> {

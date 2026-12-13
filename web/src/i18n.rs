@@ -1,10 +1,14 @@
 //! Indonesian / English text for the dashboard.
 
 pub fn t(lang: &str, key: &str) -> &'static str {
+    lookup(lang, key).unwrap_or("?")
+}
+
+pub fn lookup(lang: &str, key: &str) -> Option<&'static str> {
     let id = lang != "en";
     macro_rules! pick {
         ($($k:literal => $id:literal, $en:literal;)*) => {
-            match key { $($k => if id { $id } else { $en },)* _ => "?" }
+            match key { $($k => Some(if id { $id } else { $en }),)* _ => None }
         };
     }
     pick! {
@@ -103,5 +107,137 @@ pub fn t(lang: &str, key: &str) -> &'static str {
         "name_required" => "Nama wajib diisi.", "Name is required.";
         "light" => "Mode terang", "Light mode";
         "dark" => "Mode gelap", "Dark mode";
+        "inventory" => "Inventaris", "Inventory";
+        "screen" => "Layar", "Screen";
+        "unsaved" => "Ada perubahan yang belum disimpan", "You have unsaved changes";
+        "discard" => "Buang", "Discard";
+        "bad_token" => "Token Cloudflare Tunnel tidak valid.", "That Cloudflare Tunnel token isn't valid.";
+        "secret_set" => "Tersimpan. Kosongkan untuk tetap memakai yang lama.", "Saved. Leave empty to keep it.";
+        "secret_unset" => "Belum diisi", "Not set";
+        "upload" => "Unggah", "Upload";
+        "not_image" => "Itu bukan gambar yang bisa dipakai.", "That isn't an image the POS can use.";
+        "look" => "Tampilan kasir", "POS look";
+        "look_hint" => "Berlaku di aplikasi kasir, bukan di dasbor ini.", "Applies to the POS app, not this dashboard.";
+        "header" => "Pojok kiri atas", "Top-left corner";
+        "h_text" => "Nama toko", "Store name";
+        "h_logo" => "Logo", "Logo";
+        "h_both" => "Logo + nama", "Logo + name";
+        "h_none" => "Kosong", "Nothing";
+        "header_logo" => "Logo pojok kiri atas", "Top-left logo";
+        "pos_dark" => "Mode gelap di kasir", "Dark mode on the POS";
+        "sidebar_expanded" => "Menu samping lebar", "Wide sidebar";
+        "auto_update" => "Perbarui otomatis", "Update automatically";
+        "tour" => "Tur selamat datang", "Welcome tour";
+        "tour_replay" => "Tampilkan lagi", "Show again";
+        "tour_next" => "Tampil saat kasir dibuka berikutnya", "Shows next time the POS opens";
+        "separators" => "Format angka", "Number format";
+        "expiry" => "Batas waktu QRIS (menit)", "QRIS expiry (minutes)";
+        "client_id" => "Client ID", "Client ID";
+        "client_secret" => "Client secret", "Client secret";
+        "private_key" => "Private key (PEM)", "Private key (PEM)";
+        "merchant_id" => "Merchant ID", "Merchant ID";
+        "terminal_id" => "Terminal ID", "Terminal ID";
+        "store_id" => "Store ID", "Store ID";
+        "postal_code" => "Kode pos", "Postal code";
+        "channel_id" => "Channel ID", "Channel ID";
+        "advanced" => "Lanjutan", "Advanced";
+        "sandbox_url" => "URL sandbox", "Sandbox URL";
+        "production_url" => "URL produksi", "Production URL";
+        "token_path" => "Path token", "Token path";
+        "generate_path" => "Path generate QR", "QR generate path";
+        "query_path" => "Path cek status", "Status query path";
+        "server_key" => "Server key", "Server key";
+        "acquirer" => "Dompet digital", "E-wallet";
+        "printer" => "Printer struk", "Receipt printer";
+        "printer_kind" => "Sambungan", "Connection";
+        "p_none" => "Tidak ada", "None";
+        "p_network" => "Jaringan (LAN/Wi-Fi)", "Network (LAN/Wi-Fi)";
+        "p_device" => "USB / serial", "USB / serial";
+        "p_system" => "Printer sistem", "System printer";
+        "host" => "Alamat IP", "IP address";
+        "port" => "Port", "Port";
+        "device_path" => "Port perangkat", "Device port";
+        "device_hint" => "Misalnya COM3 atau /dev/usb/lp0", "For example COM3 or /dev/usb/lp0";
+        "system_printer" => "Printer", "Printer";
+        "choose" => "Pilih…", "Choose…";
+        "copies" => "Salinan", "Copies";
+        "feed_lines" => "Baris kosong di akhir", "Blank lines at the end";
+        "auto_print" => "Cetak otomatis setelah bayar", "Print automatically after payment";
+        "cut_paper" => "Potong kertas", "Cut paper";
+        "open_drawer" => "Buka laci uang", "Open cash drawer";
+        "test_print" => "Tes cetak", "Test print";
+        "test_sent" => "Struk tes dikirim ke printer.", "Test receipt sent to the printer.";
+        "print_failed" => "Gagal mencetak:", "Print failed:";
+        "web_access" => "Akses web (Cloudflare)", "Web access (Cloudflare)";
+        "domain" => "Domain", "Domain";
+        "tunnel_token" => "Token tunnel", "Tunnel token";
+        "web_access_hint" => "Mengganti token menyambung ulang tunnel. Menyalakan/mematikan dasbor, port, dan layar jarak jauh hanya bisa diatur di kasir.", "Changing the token reconnects the tunnel. Turning the dashboard on or off, its port and remote screen are set in the POS only.";
+        "images" => "Gambar", "Images";
+        "images_hint" => "Untuk logo struk, logo pojok kiri atas, dan elemen gambar di struk.", "For the receipt logo, the top-left logo and image elements on receipts.";
+        "no_images" => "Belum ada gambar.", "No images yet.";
+        "backup" => "Cadangan & pemulihan", "Backup & restore";
+        "backup_hint" => "File .posconfig berisi pengaturan, barang, gambar, dan riwayat penjualan. Sama dengan Ekspor di kasir. Pemulihan membuat cadangan data lama dulu; akses web komputer ini tidak berubah.", "A .posconfig file holds settings, items, images and sales history, like Export in the POS. Restoring backs up the current data first; this computer's web access stays as it is.";
+        "import_sales" => "Pulihkan juga riwayat penjualan", "Also restore sales history";
+        "export_config" => "Unduh cadangan", "Download backup";
+        "import_config" => "Pulihkan dari file", "Restore from file";
+        "imported" => "Data dipulihkan.", "Data restored.";
+        "show_untracked" => "Tampilkan semua barang", "Show all items";
+        "no_tracked" => "Belum ada barang yang stoknya dilacak.", "No items with stock tracking yet.";
+        "restock" => "Tambah stok", "Restock";
+        "count" => "Hitung ulang", "Stock count";
+        "stock_history" => "Riwayat stok", "Stock history";
+        "no_moves" => "Belum ada perubahan stok.", "No stock changes yet.";
+        "change" => "Perubahan", "Change";
+        "reason" => "Alasan", "Reason";
+        "stock_now" => "Stok sekarang:", "Current stock:";
+        "add_qty" => "Jumlah yang ditambahkan", "Quantity to add";
+        "counted_qty" => "Jumlah hasil hitung", "Counted quantity";
+        "enter_number" => "Masukkan angka.", "Enter a number.";
+        "receipt_design" => "Desain struk", "Receipt design";
+        "paper_template" => "Kertas & templat", "Paper & template";
+        "t_default" => "Bawaan", "Default";
+        "t_classic" => "Klasik", "Classic";
+        "t_minimal" => "Minimal", "Minimal";
+        "template_hint" => "Templat mengganti semua elemen. Bisa dibatalkan dengan Buang.", "A template replaces all elements. Discard undoes it.";
+        "paper" => "Lebar kertas", "Paper width";
+        "bottom_margin" => "Margin bawah (mm)", "Bottom margin (mm)";
+        "date_format" => "Format tanggal", "Date format";
+        "date_format_hint" => "%d/%m/%Y %H:%M = 13/12/2026 09:30", "%d/%m/%Y %H:%M = 13/12/2026 09:30";
+        "receipt_logo" => "Logo struk", "Receipt logo";
+        "elements" => "Elemen", "Elements";
+        "new_element" => "Elemen baru", "New element";
+        "add" => "Tambah", "Add";
+        "as_printed" => "Seperti dicetak", "As printed";
+        "layout" => "Tata letak", "Layout";
+        "el_text" => "Teks ({store}, {receipt}, {date}…)", "Text ({store}, {receipt}, {date}…)";
+        "el_data" => "Isi kode", "Code content";
+        "el_label" => "Label", "Label";
+        "image" => "Gambar", "Image";
+        "el_x" => "X (mm)", "X (mm)";
+        "el_y" => "Y (mm)", "Y (mm)";
+        "el_w" => "Lebar (mm)", "Width (mm)";
+        "el_h" => "Tinggi (mm)", "Height (mm)";
+        "font_size" => "Ukuran huruf", "Font size";
+        "align" => "Perataan", "Alignment";
+        "a_left" => "Kiri", "Left";
+        "a_center" => "Tengah", "Center";
+        "a_right" => "Kanan", "Right";
+        "bold" => "Tebal", "Bold";
+        "mono" => "Huruf monospasi", "Monospace";
+        "invert" => "Teks putih di pita hitam", "White text on black";
+        "thickness" => "Ketebalan (mm)", "Thickness (mm)";
+        "dashed" => "Putus-putus", "Dashed";
+        "show_qty" => "Tampilkan jumlah (2x)", "Show quantity (2x)";
+        "show_unit_price" => "Tampilkan harga satuan", "Show unit price";
+        "hide_when_zero" => "Sembunyikan jika nol", "Hide when zero";
+        "screen_off" => "Layar jarak jauh mati. Nyalakan di aplikasi kasir: Pengaturan → Dasbor web → Izinkan layar jarak jauh.", "Remote screen is off. Turn it on in the POS app: Settings → Web dashboard → Allow remote screen.";
+        "control" => "Kendalikan", "Control";
+        "q_low" => "Hemat data", "Data saver";
+        "q_med" => "Sedang", "Medium";
+        "q_high" => "Tajam", "Sharp";
+        "type_text" => "Ketik teks untuk dikirim", "Type text to send";
+        "send" => "Kirim", "Send";
+        "screen_hint" => "Klik layar lalu ketik untuk memakai keyboard. Kasir menampilkan pemberitahuan selama layar dilihat.", "Click the screen, then type to use the keyboard. The POS shows a notice while its screen is viewed.";
+
     }
 }
