@@ -1,4 +1,5 @@
 //! Kasir core: everything except the window.
+pub mod autostart;
 pub mod export;
 pub mod i18n;
 pub mod model;

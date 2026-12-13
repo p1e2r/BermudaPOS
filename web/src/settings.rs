@@ -70,6 +70,8 @@ fn LookCard(c: Cfg, imgs: Images) -> impl IntoView {
             </div>
             <Show when=move || header_logo.get()>{cfg::image_picker(c, "/header_logo", "header_logo", imgs)}</Show>
             {cfg::switch(c, "/dark_mode", "pos_dark")}
+            {cfg::switch(c, "/kiosk", "kiosk")}
+            {cfg::switch(c, "/autostart", "autostart")}
             {cfg::switch(c, "/sidebar_expanded", "sidebar_expanded")}
             {cfg::switch(c, "/auto_update", "auto_update")}
             {cfg::switch(c, "/inventory/block_out_of_stock", "block_oos")}

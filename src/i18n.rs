@@ -85,6 +85,14 @@ pub fn long_date(d: chrono::DateTime<chrono::Local>) -> String {
 
 fn indonesian(en: &str) -> Option<&'static str> {
     Some(match en {
+        "Web dashboard online" => "Dasbor web online",
+        "Web dashboard offline" => "Dasbor web offline",
+        "Web dashboard (this computer only)" => "Dasbor web (komputer ini saja)",
+        "Update available" => "Ada pembaruan",
+        "Kiosk mode (fullscreen)" => "Mode kios (layar penuh)",
+        "Open when the computer starts" => "Buka saat komputer dinyalakan",
+        "Kiosk mode fills the whole screen and hides the window frame. Press F11 to leave fullscreen for a moment." => "Mode kios memenuhi seluruh layar dan menyembunyikan bingkai jendela. Tekan F11 untuk keluar dari layar penuh sementara.",
+        "Couldn't change start-up setting: {}" => "Tidak bisa mengubah pengaturan saat komputer menyala: {}",
         "This screen is being viewed from the web dashboard" => "Layar ini sedang dilihat dari dasbor web",
         "Allow remote screen (see and control this computer)" => "Izinkan layar jarak jauh (lihat dan kendalikan komputer ini)",
         "Anyone signed in to the web dashboard can then use this computer. A red notice shows here while they do. Can only be switched on here, not from the web." => "Siapa pun yang masuk ke dasbor web dapat memakai komputer ini. Pemberitahuan merah muncul di sini selama dipakai. Hanya bisa dinyalakan di sini, tidak dari web.",

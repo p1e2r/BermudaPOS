@@ -24,12 +24,20 @@ fn main() {
             std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/Roboto-Bold.ttf").as_slice()),
         ]);
         ui::apply_theme(dark, None, cx);
+        cx.bind_keys([KeyBinding::new("f11", ui::ToggleFullscreen, None)]);
 
         let bounds = Bounds::centered(None, size(px(1320.), px(840.)), cx);
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_bounds: Some(if store.settings.kiosk { WindowBounds::Fullscreen(bounds) } else { WindowBounds::Windowed(bounds) }),
             window_min_size: Some(size(px(1000.), px(660.))),
-            titlebar: Some(TitlebarOptions { title: Some(store.settings.store.name.clone().into()), ..Default::default() }),
+            // Our own Chrome-style top bar replaces the system title bar
+            // (Windows, macOS; Linux keeps its own unless KASIR_CUSTOM_TITLEBAR is set).
+            titlebar: Some(TitlebarOptions {
+                title: Some(store.settings.store.name.clone().into()),
+                appears_transparent: ui::custom_titlebar(),
+                traffic_light_position: Some(point(px(14.), px(13.))),
+            }),
+            window_decorations: Some(if ui::custom_titlebar() { WindowDecorations::Client } else { WindowDecorations::Server }),
             app_id: Some("bermudapos".into()),
             ..Default::default()
         };

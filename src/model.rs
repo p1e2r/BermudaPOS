@@ -778,6 +778,10 @@ pub struct Settings {
     pub auto_update: bool,
     /// Sidebar shows labels (drawer) instead of the slim rail.
     pub sidebar_expanded: bool,
+    /// Kiosk mode: the app fills the whole screen (F11 leaves it for a moment).
+    pub kiosk: bool,
+    /// Open the app when the computer starts.
+    pub autostart: bool,
     pub header: HeaderStyle,
     /// Image (in the Images library) shown in the top bar.
     pub header_logo: String,
@@ -800,6 +804,8 @@ impl Default for Settings {
             onboarded: false,
             auto_update: true,
             sidebar_expanded: true,
+            kiosk: false,
+            autostart: false,
             header: HeaderStyle::Text,
             header_logo: String::new(),
             store: StoreInfo::default(),

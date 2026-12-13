@@ -125,6 +125,8 @@ pub fn lookup(lang: &str, key: &str) -> Option<&'static str> {
         "h_none" => "Kosong", "Nothing";
         "header_logo" => "Logo pojok kiri atas", "Top-left logo";
         "pos_dark" => "Mode gelap di kasir", "Dark mode on the POS";
+        "kiosk" => "Mode kios (layar penuh)", "Kiosk mode (fullscreen)";
+        "autostart" => "Buka saat komputer dinyalakan", "Open when the computer starts";
         "sidebar_expanded" => "Menu samping lebar", "Wide sidebar";
         "auto_update" => "Perbarui otomatis", "Update automatically";
         "tour" => "Tur selamat datang", "Welcome tour";

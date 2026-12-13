@@ -26,6 +26,15 @@ use kasir::store::Store;
 pub const ORANGE: u32 = 0x0a84ff; // accent (blue)
 
 /// Switch light/dark and apply the Kasir orange to primary buttons and focus rings.
+gpui::actions!(kasir, [ToggleFullscreen]);
+
+/// Draw our own top bar instead of the system title bar.
+pub fn custom_titlebar() -> bool {
+    cfg!(any(windows, target_os = "macos")) || std::env::var("KASIR_CUSTOM_TITLEBAR").is_ok()
+}
+
+pub const TITLEBAR_H: f32 = 40.;
+
 pub fn apply_theme(dark: bool, window: Option<&mut Window>, cx: &mut App) {
     use gpui_kit::component::{Theme, ThemeMode};
     Theme::change(if dark { ThemeMode::Dark } else { ThemeMode::Light }, window, cx);
@@ -415,6 +424,14 @@ impl Kasir {
             this.check_updates(false, cx);
         }
         this.sync_remote(cx);
+        // Keep the clock in the top bar current.
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(Duration::from_secs(20)).await;
+            if this.update(cx, |_, cx| cx.notify()).is_err() {
+                break;
+            }
+        })
+        .detach();
         if let Ok(tab) = std::env::var("KASIR_TAB") {
             // Used for screenshots / demos: open straight on a tab.
             this.tab = match tab.as_str() {
@@ -571,6 +588,9 @@ impl Kasir {
     /// Items or settings were changed from the web dashboard.
     fn on_remote_change(&mut self, cx: &mut Context<Self>) {
         kasir::i18n::set_lang(if self.store.settings.language == "en" { kasir::i18n::Lang::En } else { kasir::i18n::Lang::Id });
+        if self.draft.autostart != self.store.settings.autostart {
+            self.apply_autostart(cx);
+        }
         self.draft = self.store.settings.clone();
         self.designer.draft = self.store.settings.receipt.design.clone();
         self.designer.selected = None;
@@ -1213,6 +1233,7 @@ impl Kasir {
             return;
         }
         let dark_changed = s.dark_mode != self.store.settings.dark_mode;
+        let autostart_changed = s.autostart != self.store.settings.autostart;
         self.store.settings = s.clone();
         self.draft = s;
         match self.store.save_settings() {
@@ -1222,8 +1243,25 @@ impl Kasir {
         if dark_changed {
             apply_theme(self.store.settings.dark_mode, Some(window), cx);
         }
+        self.apply_kiosk(window);
+        if autostart_changed {
+            self.apply_autostart(cx);
+        }
         self.designer.dirty = true;
         self.sync_remote(cx);
+    }
+
+    /// Fullscreen when kiosk mode is on, a normal window when it's off.
+    fn apply_kiosk(&self, window: &mut Window) {
+        if window.is_fullscreen() != self.store.settings.kiosk {
+            window.toggle_fullscreen();
+        }
+    }
+
+    fn apply_autostart(&mut self, cx: &mut Context<Self>) {
+        if let Err(e) = kasir::autostart::set(self.store.settings.autostart) {
+            self.toast(ftr("Couldn't change start-up setting: {}", &[&e as &dyn std::fmt::Display]), true, cx);
+        }
     }
 
     fn export_config(&mut self, cx: &mut Context<Self>) {
@@ -1688,6 +1726,7 @@ impl Render for Kasir {
         if std::mem::take(&mut self.remote.reload_inputs) {
             self.load_settings_inputs(window, cx);
             apply_theme(self.store.settings.dark_mode, Some(window), cx);
+            self.apply_kiosk(window);
         }
         let p = pal(cx, self.store.settings.dark_mode);
         let body = match self.tab {
@@ -1702,12 +1741,19 @@ impl Render for Kasir {
         let mut root = div()
             .size_full()
             .relative()
+            // F11 (bound in main.rs): leave or re-enter fullscreen for a moment.
+            .on_action(|_: &ToggleFullscreen, window, _| window.toggle_fullscreen())
             .bg(p.bg)
             .text_color(p.fg)
             .font_family("Roboto")
+            .flex()
+            .flex_col()
+            .when(custom_titlebar() && !window.is_fullscreen(), |r| r.child(self.render_titlebar(&p, window, cx)))
             .child(
                 h_flex()
-                    .size_full()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
                     .child(self.render_sidebar(&p, cx))
                     .child(
                         v_flex()
@@ -1752,6 +1798,95 @@ impl Render for Kasir {
 }
 
 impl Kasir {
+    /// Chrome-style top bar: current page as a tab, drag area, status, window buttons.
+    fn render_titlebar(&self, p: &Pal, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let mac = cfg!(target_os = "macos");
+        let bar_bg = if p.dark { hex(0x0b0d11) } else { hex(0xdfe3ea) };
+        let ico = |path: &'static str, col: Hsla, size: f32| svg().path(path).size(px(size)).flex_none().text_color(col);
+
+        // The open page, drawn like a browser tab joined to the page below.
+        let tab = h_flex()
+            .h(px(TITLEBAR_H - 6.))
+            .mt(px(6.))
+            .px_4()
+            .gap_2()
+            .items_center()
+            .rounded_t(px(10.))
+            .bg(p.bg)
+            .min_w(px(160.))
+            .max_w(px(260.))
+            .child(ico(self.tab.icon(), p.accent, 16.))
+            .child(div().text_sm().font_weight(FontWeight::MEDIUM).truncate().child(self.tab.label()));
+
+        // Status: web dashboard and updates.
+        let mut status = h_flex().gap_3().items_center().text_xs().text_color(p.muted);
+        if self.store.settings.remote.enabled {
+            let (dot, text) = match self.remote.tunnel.status() {
+                kasir::tunnel::Status::Online(_) => (p.success, tr("Web dashboard online")),
+                kasir::tunnel::Status::Connecting => (p.warning, tr("Connecting to Cloudflare…")),
+                kasir::tunnel::Status::Error(_) => (p.danger, tr("Web dashboard offline")),
+                kasir::tunnel::Status::Off => (p.muted, tr("Web dashboard (this computer only)")),
+            };
+            status = status.child(h_flex().gap_1p5().items_center().child(ico("app-icons/globe.svg", p.muted, 14.)).child(div().size(px(8.)).rounded_full().bg(dot)).child(text));
+        }
+        if matches!(self.update, UpdateState::Available(_)) {
+            status = status.child(div().px_2().py_0p5().rounded_full().bg(p.primary_container).text_color(p.on_primary_container).child(tr("Update available")));
+        }
+        status = status.child(div().font_weight(FontWeight::MEDIUM).text_color(p.fg).child(chrono::Local::now().format("%H:%M").to_string()));
+
+        // Window buttons (macOS keeps its own traffic lights on the left).
+        let maximized = window.is_maximized();
+        let button = |id: &'static str, path: &'static str, area: WindowControlArea, close: bool| {
+            div()
+                .id(id)
+                .w(px(46.))
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .window_control_area(area)
+                .hover(move |d| if close { d.bg(hex(0xc42b1c)).text_color(gpui::white()) } else { d.bg(p.fg.opacity(0.08)) })
+                .text_color(p.fg)
+                .child(ico(path, p.fg, 15.))
+        };
+        let controls = h_flex()
+            .h_full()
+            .child(button("tb-min", "app-icons/minus.svg", WindowControlArea::Min, false).on_click(|_, window, _| window.minimize_window()))
+            .child(
+                button("tb-max", if maximized { "app-icons/copy.svg" } else { "app-icons/square.svg" }, WindowControlArea::Max, false)
+                    .on_click(|_, window, _| window.zoom_window()),
+            )
+            .child(button("tb-close", "app-icons/x.svg", WindowControlArea::Close, true).on_click(|_, window, _| window.remove_window()));
+
+        h_flex()
+            .id("titlebar")
+            .h(px(TITLEBAR_H))
+            .w_full()
+            .flex_none()
+            .bg(bar_bg)
+            .items_end()
+            .child(div().w(px(if mac { 84. } else { 10. })).flex_none())
+            .child(tab)
+            .child(
+                // Drag area (Windows: native hit test; macOS/Linux: start a move).
+                div()
+                    .id("titlebar-drag")
+                    .flex_1()
+                    .h_full()
+                    .window_control_area(WindowControlArea::Drag)
+                    .on_mouse_down(MouseButton::Left, |ev, window, _| {
+                        if ev.click_count == 2 {
+                            window.titlebar_double_click();
+                        } else if !cfg!(windows) {
+                            window.start_window_move();
+                        }
+                    }),
+            )
+            .child(div().h_full().flex().items_center().pr_3().child(status))
+            .when(!mac, |b| b.child(controls))
+            .into_any_element()
+    }
+
     fn render_screen_notice(&self, p: &Pal) -> AnyElement {
         h_flex()
             .mx_6()
@@ -4231,7 +4366,23 @@ impl Kasir {
             .child(Switch::new("dark").label(tr("Dark mode")).checked(d.dark_mode).on_click(cx.listener(|this, v: &bool, _, cx| {
                 this.draft.dark_mode = *v;
                 cx.notify();
-            })));
+            })))
+            .child(Switch::new("kiosk").label(tr("Kiosk mode (fullscreen)")).checked(d.kiosk).on_click(cx.listener(|this, v: &bool, window, cx| {
+                // Applies right away; no need to press Save.
+                this.draft.kiosk = *v;
+                this.store.settings.kiosk = *v;
+                let _ = this.store.save_settings();
+                this.apply_kiosk(window);
+                cx.notify();
+            })))
+            .child(Switch::new("autostart").label(tr("Open when the computer starts")).checked(d.autostart).on_click(cx.listener(|this, v: &bool, _, cx| {
+                this.draft.autostart = *v;
+                this.store.settings.autostart = *v;
+                let _ = this.store.save_settings();
+                this.apply_autostart(cx);
+                cx.notify();
+            })))
+            .child(div().text_xs().text_color(p.muted).child(tr("Kiosk mode fills the whole screen and hides the window frame. Press F11 to leave fullscreen for a moment.")));
         let checking = matches!(self.update, UpdateState::Checking | UpdateState::Installing);
         let updates = card(p)
             .child(div().text_lg().font_weight(FontWeight::BOLD).child(tr("Updates")))
