@@ -129,13 +129,15 @@ pub fn install(r: &Release) -> Result<()> {
             .find(|p| p.extension().is_some_and(|x| x == "app"))
             .ok_or_else(|| anyhow!("Update has no app inside"))?;
         let current = current_app_bundle().ok_or_else(|| anyhow!("Can't find the running app bundle"))?;
-        let script = format!(
-            "while kill -0 {pid} 2>/dev/null; do sleep 0.3; done; rm -rf '{cur}'; mv '{new}' '{cur}'; xattr -dr com.apple.quarantine '{cur}' 2>/dev/null; open '{cur}'",
-            pid = std::process::id(),
-            cur = current.display(),
-            new = new_app.display()
-        );
-        std::process::Command::new("sh").arg("-c").arg(script).spawn()?;
+        // Paths go in as arguments ($1..$3), never into the script text, so odd
+        // folder names can't change what the script does.
+        const SCRIPT: &str = r#"while kill -0 "$1" 2>/dev/null; do sleep 0.3; done; rm -rf -- "$2" && mv -- "$3" "$2"; xattr -dr com.apple.quarantine "$2" 2>/dev/null; open "$2""#;
+        std::process::Command::new("sh")
+            .args(["-c", SCRIPT, "bermudapos-update"])
+            .arg(std::process::id().to_string())
+            .arg(&current)
+            .arg(&new_app)
+            .spawn()?;
         Ok(())
     } else {
         bail!("Automatic updates aren't available on this system. Download the new version from {}", r.page)
